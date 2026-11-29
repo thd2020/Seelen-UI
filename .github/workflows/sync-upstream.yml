@@ -6,24 +6,36 @@ on:
   workflow_dispatch: # Manual trigger
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
 
 jobs:
   sync:
     name: Sync upstream/master into fork master
     runs-on: ubuntu-latest
     steps:
+      - name: Verify deploy key secret is configured
+        env:
+          DEPLOY_KEY: ${{ secrets.UPSTREAM_SYNC_DEPLOY_KEY }}
+        run: |
+          if [ -z "$DEPLOY_KEY" ]; then
+            echo "::error::Secret UPSTREAM_SYNC_DEPLOY_KEY is not set."
+            echo "Add a write-enabled SSH deploy key under Settings -> Deploy keys and save"
+            echo "its private key under Settings -> Secrets and variables -> Actions as UPSTREAM_SYNC_DEPLOY_KEY."
+            exit 1
+          fi
+
       - name: Checkout fork master
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           ref: master
           fetch-depth: 0
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Configure git
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
+          # GITHUB_TOKEN cannot push commits that touch .github/workflows/*;
+          # use a repo-scoped, write-enabled SSH deploy key instead.
+          ssh-key: ${{ secrets.UPSTREAM_SYNC_DEPLOY_KEY }}
 
       - name: Add upstream remote
         run: |
@@ -31,7 +43,7 @@ jobs:
           git remote -v
 
       - name: Fetch upstream
-        run: git fetch upstream master
+        run: git fetch --no-tags upstream master
 
       - name: Sync upstream into fork (ff-only)
         run: |
