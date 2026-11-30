@@ -101,7 +101,12 @@ pub fn on_pos_changing(hwnd: HWND, pos: &mut WINDOWPOS) {
         right: x + w,
         bottom: y + h,
     };
-    let Some(screen) = Screen::for_rect(&proposed) else {
+    let screen = if w == 0 {
+        Screen::for_window(hwnd).or_else(|| Screen::for_rect(&proposed))
+    } else {
+        Screen::for_rect(&proposed)
+    };
+    let Some(screen) = screen else {
         return;
     };
 

@@ -17,6 +17,10 @@ pub const ATTACH_MESSAGE: &str = "SeelenUI.NotificationCenter.Attach";
 /// Registered window message that detaches the component from the window it is sent to.
 pub const DETACH_MESSAGE: &str = "SeelenUI.NotificationCenter.Detach";
 
+/// Non-zero `LRESULT` returned by the subclassed host window for [`ATTACH_MESSAGE`], proving
+/// this DLL copy is loaded and actively subclassing the window (unlike `DefWindowProc`'s `0`).
+pub const ATTACH_ACK: usize = 0x5EE1_0A77;
+
 /// Folder, in the notification host's `LocalState`, with the theme icons for the cards and
 /// banners. It is the only place the sandboxed host can read. `map.txt` in it maps app names to
 /// icon files, one `name=file` per line, names compared case-insensitively.

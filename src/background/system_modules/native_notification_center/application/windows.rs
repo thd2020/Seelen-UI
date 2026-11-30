@@ -6,10 +6,11 @@
 //!   the host's `LocalState`, named by its content: the host keeps a loaded copy for the rest of
 //!   its life (the component pins itself), and a new Seelen build brings a new file instead of
 //!   failing to replace a loaded one.
-//! - A `WH_CALLWNDPROC` hook on each thread of the host's windows loads the DLL there, then the
-//!   attach message starts the component on each window. New windows are attached as they show.
-//! - The center opens and closes through the shell's own Win + A hotkey handler, the way the
-//!   keyboard shortcut does, without the launch zoom of the `ms-actioncenter:` link.
+//! - A dedicated long-lived worker thread owns the `WH_CALLWNDPROC` hooks on the host's threads
+//!   (Windows unhooks `HHOOK`s automatically if the installing thread exits) so hooks installed
+//!   while the host is suspended remain active until it wakes.
+//! - The center opens and closes through the shell's own Win + A hotkey handler when supported,
+//!   verified against the live host window with fallbacks to `ms-actioncenter:` and `Escape`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -18,12 +19,14 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
 
 use slu_ipc::notification_center::{
-    ATTACH_MESSAGE, CARD_HEIGHT, DETACH_MESSAGE, HOOK_PROC, HOST_PACKAGE_FAMILY, ICONS_FOLDER,
+    ATTACH_ACK, ATTACH_MESSAGE, CARD_HEIGHT, DETACH_MESSAGE, HOOK_PROC, HOST_PACKAGE_FAMILY,
+    ICONS_FOLDER,
 };
 use windows::{
     Win32::{
@@ -34,6 +37,10 @@ use windows::{
         },
         UI::{
             HiDpi::GetDpiForWindow,
+            Input::KeyboardAndMouse::{
+                INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+                MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_ESCAPE,
+            },
             WindowsAndMessaging::{
                 EnumThreadWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindowRect, HHOOK,
                 HOOKPROC, IsWindow, PostMessageW, RegisterWindowMessageW, SMTO_ABORTIFHUNG,
@@ -55,7 +62,7 @@ use crate::{
     system_modules::native_notification_center::domain::{
         NativeNotificationCenterSystem, ThemeIcons,
     },
-    utils::lock_free::TracedMutex,
+    utils::{lock_free::TracedMutex, spawn_named_thread},
     windows_api::WindowsApi,
 };
 
@@ -68,12 +75,23 @@ const DLL_NAME: &str = "sluhk.dll";
 const SEND_TIMEOUT_MS: u32 = 2000;
 /// The shell's id for its Win + A (notification center) hotkey.
 const NOTIFICATION_CENTER_HOTKEY: usize = 500;
+/// `MOD_WIN` modifier in `WM_HOTKEY` `lParam`.
+const HOTKEY_MOD_WIN: u16 = 0x0008;
+/// `'A'` virtual key in `WM_HOTKEY` `lParam`.
+const HOTKEY_VK_A: u16 = 0x41;
+/// Time to wait for the shell hotkey to show the center before falling back.
+const OPEN_VERIFY_TIMEOUT: Duration = Duration::from_millis(250);
+/// Time to wait for the shell hotkey to close the center before falling back to Escape.
+const CLOSE_VERIFY_TIMEOUT: Duration = Duration::from_millis(150);
+/// Poll interval while waiting for the center window to reflect a toggle.
+const TOGGLE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// A click outside the open center closes it right before the click lands: a toggle within this
 /// time of the center closing is that same click, and leaves it closed.
 const JUST_CLOSED: Duration = Duration::from_millis(600);
 
 pub struct WindowsNativeNotificationCenter {
     shared: Arc<Shared>,
+    worker_tx: Option<mpsc::Sender<WorkerCommand>>,
 }
 
 impl NativeNotificationCenterSystem for WindowsNativeNotificationCenter {
@@ -82,16 +100,44 @@ impl NativeNotificationCenterSystem for WindowsNativeNotificationCenter {
             shared: Arc::new(Shared {
                 enabled: AtomicBool::new(false),
                 failed: AtomicBool::new(false),
-                injection: TracedMutex::new(None),
+                toggling: AtomicBool::new(false),
                 closed_at: TracedMutex::new(None),
                 icons_generation: AtomicUsize::new(0),
             }),
+            worker_tx: None,
         }
     }
 
     fn init(&mut self) -> Result<()> {
-        let shared = self.shared.clone();
-        HookManager::subscribe(move |(event, window)| shared.on_window_event(event, window));
+        let (tx, rx) = mpsc::channel();
+        let worker_shared = self.shared.clone();
+        spawn_named_thread("Native Notification Center Worker", move || {
+            run_worker(rx, worker_shared);
+        });
+
+        let hook_tx = tx.clone();
+        let hook_shared = self.shared.clone();
+        HookManager::subscribe(move |(event, window)| match event {
+            WindowEvent::Created | WindowEvent::Shown | WindowEvent::Uncloaked => {
+                if hook_shared.enabled.load(Ordering::SeqCst)
+                    && !hook_shared.failed.load(Ordering::SeqCst)
+                    && is_host_window(&window)
+                {
+                    let _ = hook_tx.send(WorkerCommand::Attach(window.handle()));
+                }
+            }
+            WindowEvent::Cloaked | WindowEvent::Hidden => {
+                if is_host_window(&window) && is_center_sized(window.hwnd()) {
+                    *hook_shared.closed_at.lock() = Some(Instant::now());
+                }
+            }
+            WindowEvent::Destroyed => {
+                let _ = hook_tx.send(WorkerCommand::Forget(window.handle()));
+            }
+            _ => {}
+        });
+
+        self.worker_tx = Some(tx);
         Ok(())
     }
 
@@ -103,12 +149,11 @@ impl NativeNotificationCenterSystem for WindowsNativeNotificationCenter {
         self.shared.failed.store(false, Ordering::SeqCst);
         if enabled {
             log::info!("Restyling Windows' notification center");
-            for window in host_windows() {
-                self.shared.attach(window);
-            }
         } else {
             log::info!("Giving Windows' notification center its own look back");
-            self.shared.detach_all();
+        }
+        if let Some(tx) = &self.worker_tx {
+            let _ = tx.send(WorkerCommand::SetEnabled(enabled));
         }
         Ok(())
     }
@@ -152,148 +197,72 @@ impl NativeNotificationCenterSystem for WindowsNativeNotificationCenter {
         self.shared
             .icons_generation
             .store(generation, Ordering::SeqCst);
-        // the attach message carries the generation: the host loads the new icons
-        self.shared.reattach_all();
+        if let Some(tx) = &self.worker_tx {
+            let _ = tx.send(WorkerCommand::ReattachAll);
+        }
         Ok(())
     }
 
     fn toggle(&self) -> Result<()> {
-        if open_center().is_none() {
+        let existing = open_center().map(|window| window.handle());
+        if existing.is_none() {
             let closed_at = *self.shared.closed_at.lock();
             if closed_at.is_some_and(|at| at.elapsed() < JUST_CLOSED) {
                 return Ok(());
             }
         }
-        // The hotkey handler toggles: it closes an open center.
-        if invoke_shell_hotkey(NOTIFICATION_CENTER_HOTKEY).is_err() {
-            std::process::Command::new("explorer.exe")
-                .arg("ms-actioncenter:")
-                .spawn()?;
+        if self.shared.toggling.swap(true, Ordering::SeqCst) {
+            return Ok(());
         }
+        let shared = self.shared.clone();
+        spawn_named_thread("Notification Center Toggle", move || {
+            let _guard = ToggleGuard(&shared.toggling);
+            toggle_worker(existing);
+        });
         Ok(())
     }
 }
 
-/// State shared with the window events subscription.
+impl Drop for WindowsNativeNotificationCenter {
+    fn drop(&mut self) {
+        self.worker_tx.take();
+    }
+}
+
+/// State shared with the window events subscription, worker thread, and toggle calls.
 struct Shared {
     enabled: AtomicBool,
     /// Loading or hooking failed: don't retry (and log) on every window event until the next
     /// time the module is enabled.
     failed: AtomicBool,
-    injection: TracedMutex<Option<Injection>>,
+    /// Prevents overlapping toggle sequences while waiting to verify open/close.
+    toggling: AtomicBool,
     /// When the center last closed.
     closed_at: TracedMutex<Option<Instant>>,
     icons_generation: AtomicUsize,
 }
 
-impl Shared {
-    fn on_window_event(&self, event: WindowEvent, window: Window) {
-        match event {
-            WindowEvent::Created | WindowEvent::Shown | WindowEvent::Uncloaked => {
-                if self.enabled.load(Ordering::SeqCst) && is_host_window(&window) {
-                    self.attach(window);
-                }
-            }
-            WindowEvent::Cloaked | WindowEvent::Hidden => {
-                if is_host_window(&window) && is_center_sized(window.hwnd()) {
-                    *self.closed_at.lock() = Some(Instant::now());
-                }
-            }
-            WindowEvent::Destroyed => {
-                if let Some(injection) = self.injection.lock().as_mut() {
-                    injection.forget(window.handle());
-                }
-            }
-            _ => {}
-        }
-    }
+enum WorkerCommand {
+    SetEnabled(bool),
+    Attach(isize),
+    ReattachAll,
+    Forget(isize),
+}
 
-    /// Loads the component on the window's thread and attaches it to the window, once.
-    fn attach(&self, window: Window) {
-        if self.failed.load(Ordering::SeqCst) {
-            return;
-        }
-        let generation = self.icons_generation.load(Ordering::SeqCst);
-        let newly = {
-            let mut injection = self.injection.lock();
-            if injection.is_none() {
-                match Injection::load() {
-                    Ok(loaded) => *injection = Some(loaded),
-                    Err(err) => {
-                        log::error!("Can't load the notification center component: {err}");
-                        self.failed.store(true, Ordering::SeqCst);
-                        return;
-                    }
-                }
-            }
-            let Some(injection) = injection.as_mut() else {
-                return;
-            };
-            match injection.track(window.handle()) {
-                Ok(newly) => newly,
-                Err(err) => {
-                    log::error!("Can't hook the notification host: {err}");
-                    self.failed.store(true, Ordering::SeqCst);
-                    return;
-                }
-            }
-        };
-        // never wait on the host while holding the lock
-        if newly {
-            if send(window.handle(), &Messages::get().attach, generation) {
-                if let Some(injection) = self.injection.lock().as_mut() {
-                    injection.mark_attached(window.handle());
-                }
-            } else {
-                // UWP hosts are suspended at startup so SMTO_ABORTIFHUNG returns immediately.
-                // Keep the WH_CALLWNDPROC hook installed so the DLL attaches when the host wakes.
-                log::debug!(
-                    "Notification host window 0x{:x} didn't take attach message; keeping hook",
-                    window.handle()
-                );
-            }
-        }
-    }
+/// Result of sending [`ATTACH_MESSAGE`] to a notification host window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AttachReply {
+    Ack,
+    TimedOut,
+    NotHandled,
+}
 
-    /// Sends the attach message again to the attached windows, with the current icons.
-    fn reattach_all(&self) {
-        let generation = self.icons_generation.load(Ordering::SeqCst);
-        let windows = match self.injection.lock().as_mut() {
-            Some(injection) => {
-                injection.prune_dead();
-                injection.windows()
-            }
-            None => return,
-        };
-        for hwnd in windows {
-            if send(hwnd, &Messages::get().attach, generation)
-                && let Some(injection) = self.injection.lock().as_mut()
-            {
-                injection.mark_attached(hwnd);
-            }
-        }
-    }
+/// Resets the toggle-in-progress flag even if the toggle thread exits early.
+struct ToggleGuard<'a>(&'a AtomicBool);
 
-    /// Detaches the component from every window, unhooks the host and restarts it, so it gets
-    /// its own look back (Windows starts the host again on demand).
-    fn detach_all(&self) {
-        let Some(mut injection) = self.injection.lock().take() else {
-            return;
-        };
-        injection.prune_dead();
-        let windows = injection.windows();
-        for hwnd in &windows {
-            send(*hwnd, &Messages::get().detach, 0);
-        }
-        let processes: HashSet<u32> = windows
-            .iter()
-            .map(|hwnd| Window::from(*hwnd).process_id())
-            .filter(|pid| *pid != 0)
-            .collect();
-        drop(injection);
-        for pid in processes {
-            terminate(pid).log_error();
-        }
+impl Drop for ToggleGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
@@ -363,6 +332,31 @@ impl Injection {
         Ok(true)
     }
 
+    /// Reinstalls the `WH_CALLWNDPROC` hook on `hwnd`'s thread without forgetting other windows
+    /// on that thread.
+    fn rehook_thread(&mut self, hwnd: isize) -> Result<bool> {
+        let (_pid, thread_id) = WindowsApi::window_thread_process_id(HWND(hwnd as _));
+        if thread_id == 0 {
+            return Ok(false);
+        }
+        if let Some(thread) = self.threads.get_mut(&thread_id) {
+            let hook = unsafe {
+                SetWindowsHookExW(
+                    WH_CALLWNDPROC,
+                    self.hook_proc,
+                    Some((*self.module).into()),
+                    thread_id,
+                )?
+            };
+            thread._hook = unsafe { Owned::new(hook) };
+            thread.windows.insert(hwnd);
+            thread.attached.remove(&hwnd);
+            Ok(true)
+        } else {
+            self.track(hwnd)
+        }
+    }
+
     fn mark_attached(&mut self, hwnd: isize) {
         for thread in self.threads.values_mut() {
             if thread.windows.contains(&hwnd) {
@@ -423,20 +417,259 @@ impl Messages {
     }
 }
 
-/// Sends a message to a host window, waiting a bounded time. Returns whether it was taken.
-fn send(hwnd: isize, message: &u32, wparam: usize) -> bool {
+/// Runs on the dedicated persistent worker thread so `SetWindowsHookExW` hooks stay alive.
+fn run_worker(rx: mpsc::Receiver<WorkerCommand>, shared: Arc<Shared>) {
+    let mut injection: Option<Injection> = None;
+    for cmd in rx {
+        match cmd {
+            WorkerCommand::SetEnabled(true) => {
+                if shared.enabled.load(Ordering::SeqCst) {
+                    for window in host_windows() {
+                        attach_window(&mut injection, &shared, window.handle());
+                    }
+                }
+            }
+            WorkerCommand::SetEnabled(false) => {
+                detach_all(&mut injection);
+            }
+            WorkerCommand::Attach(hwnd) => {
+                attach_window(&mut injection, &shared, hwnd);
+            }
+            WorkerCommand::ReattachAll => {
+                reattach_all(&mut injection, &shared);
+            }
+            WorkerCommand::Forget(hwnd) => {
+                if let Some(inj) = injection.as_mut() {
+                    inj.forget(hwnd);
+                }
+            }
+        }
+    }
+}
+
+fn attach_window(injection: &mut Option<Injection>, shared: &Shared, hwnd: isize) {
+    if !shared.enabled.load(Ordering::SeqCst) || shared.failed.load(Ordering::SeqCst) {
+        return;
+    }
+    let generation = shared.icons_generation.load(Ordering::SeqCst);
+    if injection.is_none() {
+        match Injection::load() {
+            Ok(loaded) => *injection = Some(loaded),
+            Err(err) => {
+                log::error!("Can't load the notification center component: {err}");
+                shared.failed.store(true, Ordering::SeqCst);
+                return;
+            }
+        }
+    }
+    let Some(inj) = injection.as_mut() else {
+        return;
+    };
+    let newly = match inj.track(hwnd) {
+        Ok(newly) => newly,
+        Err(err) => {
+            log::error!("Can't hook the notification host: {err}");
+            shared.failed.store(true, Ordering::SeqCst);
+            return;
+        }
+    };
+    if newly {
+        send_and_verify_attach(inj, hwnd, generation);
+    }
+}
+
+fn reattach_all(injection: &mut Option<Injection>, shared: &Shared) {
+    if !shared.enabled.load(Ordering::SeqCst) {
+        return;
+    }
+    let generation = shared.icons_generation.load(Ordering::SeqCst);
+    let Some(inj) = injection.as_mut() else {
+        return;
+    };
+    inj.prune_dead();
+    for hwnd in inj.windows() {
+        send_and_verify_attach(inj, hwnd, generation);
+    }
+}
+
+fn detach_all(injection: &mut Option<Injection>) {
+    let Some(mut inj) = injection.take() else {
+        return;
+    };
+    inj.prune_dead();
+    let windows = inj.windows();
+    for hwnd in &windows {
+        send_detach(*hwnd);
+    }
+    let processes: HashSet<u32> = windows
+        .iter()
+        .map(|hwnd| Window::from(*hwnd).process_id())
+        .filter(|pid| *pid != 0)
+        .collect();
+    drop(inj);
+    for pid in processes {
+        terminate(pid).log_error();
+    }
+}
+
+fn send_and_verify_attach(inj: &mut Injection, hwnd: isize, generation: usize) {
+    match send_attach(hwnd, generation) {
+        AttachReply::Ack => {
+            inj.mark_attached(hwnd);
+            log::debug!("Attached notification center component to 0x{hwnd:x}");
+        }
+        AttachReply::TimedOut => {
+            // UWP hosts are suspended at startup so SMTO_ABORTIFHUNG returns immediately.
+            // Keep the WH_CALLWNDPROC hook installed on the worker thread so the DLL
+            // attaches when the host wakes.
+            log::debug!(
+                "Notification host window 0x{hwnd:x} didn't take attach message; keeping hook"
+            );
+        }
+        AttachReply::NotHandled => {
+            log::debug!(
+                "Notification host window 0x{hwnd:x} did not acknowledge attach; re-hooking thread"
+            );
+            match inj.rehook_thread(hwnd) {
+                Ok(true) => match send_attach(hwnd, generation) {
+                    AttachReply::Ack => {
+                        inj.mark_attached(hwnd);
+                        log::debug!(
+                            "Attached notification center component to 0x{hwnd:x} after re-hook"
+                        );
+                    }
+                    AttachReply::TimedOut => {
+                        log::debug!(
+                            "Notification host window 0x{hwnd:x} timed out on attach retry; keeping hook"
+                        );
+                    }
+                    AttachReply::NotHandled => {
+                        log::warn!(
+                            "Notification host window 0x{hwnd:x} did not acknowledge attach message"
+                        );
+                    }
+                },
+                Ok(false) => {}
+                Err(err) => {
+                    log::warn!("Failed to re-hook notification host window 0x{hwnd:x}: {err}");
+                }
+            }
+        }
+    }
+}
+
+fn classify_attach_reply(taken: isize, result: usize) -> AttachReply {
+    if taken == 0 {
+        AttachReply::TimedOut
+    } else if result == ATTACH_ACK {
+        AttachReply::Ack
+    } else {
+        AttachReply::NotHandled
+    }
+}
+
+/// Sends `ATTACH_MESSAGE` to a host window and checks whether our subclass acknowledged it.
+fn send_attach(hwnd: isize, generation: usize) -> AttachReply {
+    let mut result = 0usize;
     let taken = unsafe {
         SendMessageTimeoutW(
             HWND(hwnd as _),
-            *message,
-            WPARAM(wparam),
+            Messages::get().attach,
+            WPARAM(generation),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            SEND_TIMEOUT_MS,
+            Some(&mut result),
+        )
+    };
+    classify_attach_reply(taken.0, result)
+}
+
+fn send_detach(hwnd: isize) {
+    let _ = unsafe {
+        SendMessageTimeoutW(
+            HWND(hwnd as _),
+            Messages::get().detach,
+            WPARAM(0),
             LPARAM(0),
             SMTO_ABORTIFHUNG,
             SEND_TIMEOUT_MS,
             None,
         )
     };
-    taken.0 != 0
+}
+
+fn toggle_worker(existing: Option<isize>) {
+    let lparam = hotkey_lparam(HOTKEY_MOD_WIN, HOTKEY_VK_A);
+    let hotkey_posted = invoke_shell_hotkey(NOTIFICATION_CENTER_HOTKEY, lparam).is_ok();
+
+    if let Some(center_hwnd) = existing {
+        if hotkey_posted && wait_until(|| open_center().is_none(), CLOSE_VERIFY_TIMEOUT) {
+            return;
+        }
+        log::debug!("Shell hotkey did not close notification center; falling back to Escape");
+        close_center_with_escape(HWND(center_hwnd as _)).log_error();
+    } else {
+        if hotkey_posted && wait_until(|| open_center().is_some(), OPEN_VERIFY_TIMEOUT) {
+            return;
+        }
+        log::debug!(
+            "Shell hotkey did not open notification center; falling back to ms-actioncenter:"
+        );
+        if let Err(err) = std::process::Command::new("explorer.exe")
+            .arg("ms-actioncenter:")
+            .spawn()
+        {
+            log::error!("Failed to open native notification center via ms-actioncenter: {err}");
+        }
+    }
+}
+
+fn wait_until(mut predicate: impl FnMut() -> bool, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if predicate() {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep(TOGGLE_POLL_INTERVAL.min(deadline - now));
+    }
+}
+
+fn close_center_with_escape(hwnd: HWND) -> Result<()> {
+    slu_utils::windows::set_foreground(hwnd.0 as isize)
+        .map_err(|err| format!("Failed to focus notification center: {err}"))?;
+    let inputs = [
+        keyboard_input(VK_ESCAPE, KEYBD_EVENT_FLAGS(0)),
+        keyboard_input(VK_ESCAPE, KEYEVENTF_KEYUP),
+    ];
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        return Err("Failed to send Escape key to notification center".into());
+    }
+    Ok(())
+}
+
+fn keyboard_input(key: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: key,
+                wScan: unsafe { MapVirtualKeyW(u32::from(key.0), MAPVK_VK_TO_VSC) } as u16,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn hotkey_lparam(modifiers: u16, vk: u16) -> LPARAM {
+    LPARAM(((usize::from(vk) << 16) | usize::from(modifiers)) as isize)
 }
 
 fn is_host_window(window: &Window) -> bool {
@@ -463,8 +696,18 @@ fn host_windows() -> Vec<Window> {
 /// The notification center's window when it is open.
 fn open_center() -> Option<Window> {
     host_windows().into_iter().find(|window| {
-        window.is_visible() && !window.is_cloaked() && is_center_sized(window.hwnd())
+        window.is_visible()
+            && !window.is_cloaked()
+            && has_non_empty_rect(window.hwnd())
+            && is_center_sized(window.hwnd())
     })
+}
+
+fn has_non_empty_rect(hwnd: HWND) -> bool {
+    let mut rect = RECT::default();
+    unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+        && rect.right > rect.left
+        && rect.bottom > rect.top
 }
 
 /// The center's window is the card, or still at the shell's full height; banners are far lower.
@@ -480,7 +723,7 @@ fn is_center_sized(hwnd: HWND) -> bool {
 
 /// Runs a hotkey of the shell (the `WM_HOTKEY` ids explorer registers for its Win + key
 /// shortcuts), the same way the keyboard shortcut does.
-fn invoke_shell_hotkey(id: usize) -> Result<()> {
+fn invoke_shell_hotkey(id: usize, lparam: LPARAM) -> Result<()> {
     let shell = unsafe { FindWindowW(w!("ApplicationManager_ImmersiveShellWindow"), None)? };
     let (_pid, thread_id) = WindowsApi::window_thread_process_id(shell);
 
@@ -505,7 +748,7 @@ fn invoke_shell_hotkey(id: usize) -> Result<()> {
         return Err("the shell's hotkey window was not found".into());
     }
     for worker in workers {
-        unsafe { PostMessageW(Some(worker), WM_HOTKEY, WPARAM(id), LPARAM(0))? };
+        unsafe { PostMessageW(Some(worker), WM_HOTKEY, WPARAM(id), lparam)? };
     }
     Ok(())
 }
@@ -567,4 +810,23 @@ fn terminate(pid: u32) -> Result<()> {
         result?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_lparam_packs_modifiers_and_vk() {
+        assert_eq!(hotkey_lparam(0x0008, 0x41).0, 0x0041_0008);
+    }
+
+    #[test]
+    fn classify_attach_reply_distinguishes_ack_timeout_and_unhandled() {
+        assert_eq!(classify_attach_reply(0, 0), AttachReply::TimedOut);
+        assert_eq!(classify_attach_reply(0, ATTACH_ACK), AttachReply::TimedOut);
+        assert_eq!(classify_attach_reply(1, ATTACH_ACK), AttachReply::Ack);
+        assert_eq!(classify_attach_reply(1, 0), AttachReply::NotHandled);
+        assert_eq!(classify_attach_reply(1, 123), AttachReply::NotHandled);
+    }
 }

@@ -22,10 +22,14 @@ const ActionsScope = {
       console.warn(`Trying to execute command that is not allowed: "${command}"`);
       return;
     }
-    (invoke as any)(command, args);
+    Promise.resolve((invoke as any)(command, args)).catch((error: unknown) => {
+      console.error(`Failed to execute toolbar command "${command}":`, error);
+    });
   },
   open(path: string) {
-    invoke(SeelenCommand.OpenFile, { path });
+    invoke(SeelenCommand.OpenFile, { path }).catch((error: unknown) => {
+      console.error(`Failed to open "${path}":`, error);
+    });
   },
   // trigger is added on other step but is present too
 };

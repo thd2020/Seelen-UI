@@ -41,7 +41,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use slu_ipc::notification_center::{ATTACH_MESSAGE, DETACH_MESSAGE};
+use slu_ipc::notification_center::{ATTACH_ACK, ATTACH_MESSAGE, DETACH_MESSAGE};
 use windows::{
     Foundation::EventHandler,
     Win32::{
@@ -275,6 +275,9 @@ unsafe extern "system" fn subclass_proc(
     _data: usize,
 ) -> LRESULT {
     match msg {
+        m if m == attach_message() => {
+            return LRESULT(ATTACH_ACK as isize);
+        }
         WM_WINDOWPOSCHANGING => {
             // The shell sets the window's size and place in its own handler: adjust after it,
             // right before Windows applies the change.
