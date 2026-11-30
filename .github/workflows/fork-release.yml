@@ -10,6 +10,7 @@ on:
       - "**.md"
       - "documentation/**"
       - "extras/**"
+      - ".github/workflows/sync-upstream.yml"
   workflow_dispatch:
 
 permissions:

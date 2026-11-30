@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: read
+  issues: write
 
 concurrency:
   group: sync-upstream
@@ -14,7 +15,7 @@ concurrency:
 
 jobs:
   sync:
-    name: Sync upstream/master into fork master
+    name: Sync upstream/master into master and thd
     runs-on: ubuntu-latest
     steps:
       - name: Verify deploy key secret is configured
@@ -28,7 +29,7 @@ jobs:
             exit 1
           fi
 
-      - name: Checkout fork master
+      - name: Checkout fork
         uses: actions/checkout@v7
         with:
           ref: master
@@ -37,21 +38,201 @@ jobs:
           # use a repo-scoped, write-enabled SSH deploy key instead.
           ssh-key: ${{ secrets.UPSTREAM_SYNC_DEPLOY_KEY }}
 
-      - name: Add upstream remote
+      - name: Sync upstream/master into fork master (ff-only)
+        id: sync_master
         run: |
           git remote add upstream https://github.com/eythaann/Seelen-UI.git
-          git remote -v
+          git fetch --no-tags upstream master
 
-      - name: Fetch upstream
-        run: git fetch --no-tags upstream master
-
-      - name: Sync upstream into fork (ff-only)
-        run: |
           # Fast-forward only: never create merge commits, never force-push.
-          # Fails loudly if the fork has diverged from upstream.
+          # Fails loudly if master has diverged from upstream.
           git merge --ff-only upstream/master
           if [ "$(git rev-parse HEAD)" != "$(git rev-parse origin/master)" ]; then
             git push origin master
+            echo "master fast-forwarded to $(git rev-parse --short HEAD)"
           else
             echo "master is already up to date with upstream/master"
+          fi
+
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Merge master into thd
+        id: sync_thd
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B thd origin/thd
+
+          if git merge-base --is-ancestor master HEAD; then
+            echo "thd is already up to date with master"
+            echo "status=up_to_date" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          set +e
+          git merge --no-commit --no-ff master
+          merge_exit=$?
+          set -e
+
+          if [ "$merge_exit" -ne 0 ] && ! git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+            exit "$merge_exit"
+          fi
+
+          skipped_workflows=()
+          if [ "$merge_exit" -ne 0 ]; then
+            # Keep upstream workflows that were intentionally deleted on thd removed
+            # (DU = deleted by us, updated by them).
+            while IFS= read -r -d '' entry; do
+              xy="${entry:0:2}"
+              path="${entry:3}"
+              if [[ "$xy" == *R* || "$xy" == *C* ]]; then
+                IFS= read -r -d '' _orig
+              fi
+              if [ "$xy" = "DU" ] && [[ "$path" == .github/workflows/* ]]; then
+                echo "Keeping deleted upstream workflow removed: $path"
+                skipped_workflows+=("$path")
+                git rm -f -- "$path"
+              fi
+            done < <(git status --porcelain=v1 -z)
+          fi
+
+          mapfile -t conflicts < <(git diff --name-only --diff-filter=U)
+          if [ "${#conflicts[@]}" -gt 0 ]; then
+            echo "Merge conflicts remain in ${#conflicts[@]} file(s):"
+            printf '  - %s\n' "${conflicts[@]}"
+            git merge --abort
+
+            {
+              echo "status=conflict"
+              echo "conflicts<<CONFLICTS_EOF"
+              printf '%s\n' "${conflicts[@]}"
+              echo "CONFLICTS_EOF"
+              echo "skipped_workflows<<SKIPPED_EOF"
+              if [ "${#skipped_workflows[@]}" -gt 0 ]; then
+                printf '%s\n' "${skipped_workflows[@]}"
+              fi
+              echo "SKIPPED_EOF"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Include [skip ci] so automated upstream merges into thd do not trigger
+          # fork-release.yml on every sync.
+          git commit -m "Merge branch 'master' into thd [skip ci]"
+          git push origin thd
+          echo "thd merged master ($(git rev-parse --short master)) as $(git rev-parse --short HEAD)"
+          echo "status=merged" >> "$GITHUB_OUTPUT"
+          echo "thd_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Update conflict tracking issue and summary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MASTER_SHA: ${{ steps.sync_master.outputs.sha }}
+          MASTER_SHORT_SHA: ${{ steps.sync_master.outputs.short_sha }}
+          THD_STATUS: ${{ steps.sync_thd.outputs.status }}
+          THD_SHA: ${{ steps.sync_thd.outputs.thd_sha }}
+          CONFLICTS: ${{ steps.sync_thd.outputs.conflicts }}
+          SKIPPED_WORKFLOWS: ${{ steps.sync_thd.outputs.skipped_workflows }}
+        run: |
+          LABEL="upstream-sync"
+          TITLE="Upstream sync conflict: merge master into thd"
+          MARKER="<!-- upstream-sync-sha: $MASTER_SHA -->"
+          HAS_ISSUES=$(gh api "repos/$GITHUB_REPOSITORY" --jq .has_issues)
+
+          if [ "$THD_STATUS" = "conflict" ]; then
+            BODY_FILE=$(mktemp)
+            {
+              echo "$MARKER"
+              echo "Automatic merge of \`master\` (\`$MASTER_SHORT_SHA\`) into \`thd\` hit conflicts and was aborted."
+              echo ""
+              echo "\`master\` was still fast-forwarded cleanly to \`$MASTER_SHORT_SHA\`."
+              echo ""
+              echo "### Conflicting files"
+              while IFS= read -r file; do
+                [ -n "$file" ] && echo "- \`$file\`"
+              done <<< "$CONFLICTS"
+              if [ -n "$SKIPPED_WORKFLOWS" ]; then
+                echo ""
+                echo "### Deleted upstream workflows (run \`git rm\` locally to keep removed)"
+                while IFS= read -r file; do
+                  [ -n "$file" ] && echo "- \`$file\`"
+                done <<< "$SKIPPED_WORKFLOWS"
+              fi
+              echo ""
+              echo "### How to resolve"
+              echo '```bash'
+              echo "git fetch origin"
+              echo "git switch thd"
+              echo "git merge origin/master"
+              echo "# resolve conflicts, then:"
+              echo "git commit && git push origin thd"
+              echo '```'
+              echo ""
+              echo "_Updates automatically if \`master\` advances while still conflicting, and closes once resolved._"
+            } > "$BODY_FILE"
+
+            cat "$BODY_FILE" >> "$GITHUB_STEP_SUMMARY"
+
+            if [ "$HAS_ISSUES" != "true" ]; then
+              echo "::warning::Merge conflicts blocked updating thd, and GitHub Issues are disabled on this repo."
+              echo "Enable Settings -> General -> Features -> Issues to track conflicts automatically."
+              exit 0
+            fi
+
+            gh label create "$LABEL" \
+              --repo "$GITHUB_REPOSITORY" \
+              --description "Automated upstream sync conflict tracking" \
+              --color "d93f0b" \
+              --force >/dev/null
+
+            EXISTING_NUM=$(gh issue list \
+              --repo "$GITHUB_REPOSITORY" \
+              --label "$LABEL" \
+              --state open \
+              --limit 1 \
+              --json number \
+              --jq '.[0].number // empty')
+
+            if [ -n "$EXISTING_NUM" ]; then
+              EXISTING_BODY=$(gh issue view "$EXISTING_NUM" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
+              if grep -Fq -- "$MARKER" <<< "$EXISTING_BODY"; then
+                echo "Tracking issue #$EXISTING_NUM already reflects $MASTER_SHORT_SHA; skipping update."
+              else
+                gh issue edit "$EXISTING_NUM" --repo "$GITHUB_REPOSITORY" --body-file "$BODY_FILE" >/dev/null
+                echo "Updated tracking issue #$EXISTING_NUM for $MASTER_SHORT_SHA."
+              fi
+            else
+              gh issue create \
+                --repo "$GITHUB_REPOSITORY" \
+                --title "$TITLE" \
+                --label "$LABEL" \
+                --body-file "$BODY_FILE"
+            fi
+            exit 0
+          fi
+
+          if [ "$THD_STATUS" = "merged" ]; then
+            echo "Merged \`master\` (\`$MASTER_SHORT_SHA\`) into \`thd\` (\`$THD_SHA\`) with \`[skip ci]\`." \
+              >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "\`thd\` is already up to date with \`master\` (\`$MASTER_SHORT_SHA\`)." \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ "$HAS_ISSUES" = "true" ]; then
+            EXISTING_NUM=$(gh issue list \
+              --repo "$GITHUB_REPOSITORY" \
+              --label "$LABEL" \
+              --state open \
+              --limit 1 \
+              --json number \
+              --jq '.[0].number // empty')
+
+            if [ -n "$EXISTING_NUM" ]; then
+              gh issue close "$EXISTING_NUM" \
+                --repo "$GITHUB_REPOSITORY" \
+                --comment "Resolved: \`thd\` is now up to date with \`master\` (\`$MASTER_SHORT_SHA\`)."
+            fi
           fi
