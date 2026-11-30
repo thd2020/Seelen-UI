@@ -31,6 +31,11 @@ pub fn reveal(path: &Path) -> Result<()> {
     imp::reveal(path)
 }
 
+/// Opens the OS properties dialog for a file or folder.
+pub fn show_properties(path: &Path) -> Result<()> {
+    imp::show_properties(path)
+}
+
 /// Executable of an installed app identified by its OS app id (the `umid` of the weg items).
 /// `None` when the app is known but has no executable of its own.
 pub fn app_executable(app_id: &str) -> Result<Option<PathBuf>> {

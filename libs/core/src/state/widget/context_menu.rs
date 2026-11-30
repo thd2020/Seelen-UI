@@ -18,15 +18,35 @@ pub struct ContextMenu {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(all(feature = "gen-binds", not(feature = "salvo")), derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(all(feature = "gen-binds", not(feature = "salvo")), ts(export, optional_fields = nullable))]
+pub struct ContextMenuSecondaryAction {
+    pub key: String,
+    #[serde(default)]
+    pub value: Option<TsUnknown>,
+    pub icon: String,
+    #[serde(default)]
+    pub tooltip: Option<String>,
+    pub callback_event: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(all(feature = "gen-binds", not(feature = "salvo")), derive(ts_rs::TS))]
 #[serde(tag = "type", rename_all_fields = "camelCase")]
 #[cfg_attr(all(feature = "gen-binds", not(feature = "salvo")), ts(optional_fields = nullable))]
 pub enum ContextMenuItem {
     Separator,
+    Header {
+        label: String,
+    },
     Item {
         key: String,
         value: Option<TsUnknown>,
         icon: Option<String>,
         label: String,
+        /// Optional hover tooltip text for the menu item.
+        #[serde(default)]
+        tooltip: Option<String>,
         /// event name to be emitted on click, `key` will be sent as payload
         callback_event: String,
         /// If not null, the item will display a checkbox.
@@ -34,6 +54,9 @@ pub enum ContextMenuItem {
         checked: Option<bool>,
         disabled: Option<bool>,
         danger: Option<bool>,
+        /// Optional inline secondary action button (e.g. unpin/remove from Jump List).
+        #[serde(default)]
+        secondary_action: Option<ContextMenuSecondaryAction>,
     },
     Submenu {
         identifier: uuid::Uuid,

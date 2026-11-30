@@ -25,7 +25,8 @@
 </script>
 
 <button class="menu-item" data-skin="transparent" onclick={handleClick}>
-  {#if item.icon?.startsWith("http://asset.localhost")}
+  {#if item.icon?.startsWith("http://asset.localhost") || item.icon?.startsWith("https://asset.localhost") ||
+  item.icon?.startsWith("data:")}
     <img class="menu-item-img-icon" src={item.icon} alt="" />
   {:else}
     <Icon iconName={item.icon as any} />

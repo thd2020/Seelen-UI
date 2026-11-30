@@ -6,7 +6,7 @@
   import type { AppOrFileWegItem } from "../../types.ts";
   import { settingsState } from "../../state/settings.svelte.ts";
   import { focused, windowsState } from "../../state/windows.svelte.ts";
-  import { getUserApplicationContextMenu, launchItem } from "../../appMenu.ts";
+  import { getUserApplicationContextMenu, launchItem, updateAppContextMenuJumpList } from "../../appMenu.ts";
   import {
     dismissPreviewWidget,
     hoverPreviewDelay,
@@ -116,14 +116,49 @@
     }
   }
 
-  function onContextMenu(e: MouseEvent) {
+  const FAST_JUMP_LIST_MS = 120;
+  let contextMenuSeq = 0;
+
+  async function onContextMenu(e: MouseEvent) {
     e.stopPropagation();
+    dismissPreviewWidget();
+    const seq = ++contextMenuSeq;
     const alignX = settingsState.popupAlignX;
     const alignY = settingsState.popupAlignY;
+    const targetPath = item.relaunch?.command || item.path || null;
+
+    const jumpListPromise = invoke(SeelenCommand.GetAppJumpList, {
+      path: targetPath,
+      umid: item.umid,
+    }).catch(() => null);
+
+    const quick = await Promise.race([
+      jumpListPromise.then((jumpList) => ({ timedOut: false as const, jumpList })),
+      new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), FAST_JUMP_LIST_MS)),
+    ]);
+
+    if (seq !== contextMenuSeq) return;
+
+    const menu = getUserApplicationContextMenu(
+      $t,
+      item,
+      windows,
+      quick.timedOut ? null : quick.jumpList,
+      alignX,
+      alignY,
+    );
     invoke(SeelenCommand.TriggerContextMenu, {
-      menu: { ...getUserApplicationContextMenu($t, item, windows), alignX, alignY },
+      menu,
       forwardTo: null,
     });
+
+    if (quick.timedOut) {
+      jumpListPromise.then((jumpList) => {
+        if (seq === contextMenuSeq && jumpList?.categories.length) {
+          updateAppContextMenuJumpList(menu.identifier, jumpList);
+        }
+      });
+    }
   }
 </script>
 

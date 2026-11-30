@@ -237,6 +237,9 @@ slu_commands_declaration! {
     SelectFileOnExplorer =
         @fallible()
         select_file_on_explorer(path: std::path::PathBuf),
+    ShowFileProperties =
+        @fallible()
+        show_file_properties(path: std::path::PathBuf),
     Run =
         @webview()
         @fallible()
@@ -566,6 +569,21 @@ slu_commands_declaration! {
         @webview()
         @fallible()
         weg_import_pinned_taskbar_items() -> usize,
+    GetAppJumpList =
+        @fallible()
+        get_app_jump_list(
+        #[cfg_attr(feature = "gen-binds", ts(optional = nullable))]
+        path: Option<std::path::PathBuf>,
+        #[cfg_attr(feature = "gen-binds", ts(optional = nullable))]
+        umid: Option<String>
+    ) -> AppJumpList,
+    LaunchJumpListEntry =
+        @webview()
+        @fallible()
+        launch_jump_list_entry(entry: JumpListEntry),
+    RemoveJumpListEntry =
+        @fallible()
+        remove_jump_list_entry(entry: JumpListEntry) -> bool,
 
     // Windows Manager
     WmGetRenderTree = wm_get_render_tree() -> TwmGlobalRuntimeTree,

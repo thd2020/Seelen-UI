@@ -3,15 +3,26 @@ app_menu:
   close_multiple: Close All
   copy_handles: Copy Handles
   edit_app_icon: Edit App Icon
+  jump_list_frequent: Frequent
+  jump_list_pinned: Pinned
+  jump_list_recent: Recent
+  jump_list_tasks: Tasks
   kill: Kill Process
   kill_multiple: Kill All Processes
+  minimize: Minimize
+  minimize_all: Minimize All
+  more_options: More Options
   open_file_location: Open File Location
   pin: Pin
   pin_to_center: Pin to Center
   pin_to_left: Pin to Left
   pin_to_right: Pin to Right
+  properties: Properties
+  remove_from_list: Remove from this list
+  restore: Restore
   run_as: Run as Administrator
   unpin: Unpin
+  windows: Open Windows
 context_menu:
   edit_icon: Edit Icon
   remove_module: Remove Module

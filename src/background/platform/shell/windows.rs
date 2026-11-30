@@ -1,5 +1,11 @@
 use std::path::{Path, PathBuf};
 
+use slu_utils::windows::WindowsString;
+use windows::{
+    Win32::UI::Shell::{SHOP_FILEPATH, SHObjectProperties},
+    core::PCWSTR,
+};
+
 use crate::{
     error::Result,
     utils::constants::SEELEN_COMMON,
@@ -26,6 +32,15 @@ pub fn reveal(path: &Path) -> Result<()> {
         .arg("/select,")
         .arg(path)
         .spawn()?;
+    Ok(())
+}
+
+pub fn show_properties(path: &Path) -> Result<()> {
+    let target = WindowsString::from_os_string(path.as_os_str());
+    let ok = unsafe { SHObjectProperties(None, SHOP_FILEPATH, target.as_pcwstr(), PCWSTR::null()) };
+    if !ok.as_bool() {
+        return Err(format!("Failed to open file properties for {}", path.display()).into());
+    }
     Ok(())
 }
 

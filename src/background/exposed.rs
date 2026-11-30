@@ -39,6 +39,10 @@ impl crate::tauri_handlers::Handlers {
         shell::reveal(&path)
     }
 
+    pub fn show_file_properties(path: PathBuf) -> Result<()> {
+        shell::show_properties(&path)
+    }
+
     pub fn run(
         webview: tauri::WebviewWindow,
         program: String,
