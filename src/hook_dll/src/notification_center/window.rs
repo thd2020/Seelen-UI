@@ -27,8 +27,8 @@ use windows::Win32::{
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::{
-            GetClassNameW, GetWindowRect, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-            SetWindowPos, WINDOWPOS,
+            GetClassNameW, GetWindowRect, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_NOZORDER, SetWindowPos, WINDOWPOS,
         },
     },
 };
@@ -79,8 +79,12 @@ pub fn on_detach(hwnd: HWND) {
 
 /// Adjusts the size and place the window is about to get.
 pub fn on_pos_changing(hwnd: HWND, pos: &mut WINDOWPOS) {
-    let current = window_rect(hwnd);
     let size_given = !pos.flags.contains(SWP_NOSIZE);
+    if pos.flags.contains(SWP_HIDEWINDOW) || (size_given && pos.cx == 0 && pos.cy == 0) {
+        return;
+    }
+
+    let current = window_rect(hwnd);
     let (x, y) = if pos.flags.contains(SWP_NOMOVE) {
         (current.left, current.top)
     } else {
@@ -101,36 +105,93 @@ pub fn on_pos_changing(hwnd: HWND, pos: &mut WINDOWPOS) {
         return;
     };
 
-    // The center opening at full height: make the window the card, under the top bar.
-    if size_given && pos.cy > 0 && pos.cy >= screen.monitor_height() * 6 / 10 {
-        disable_transitions(hwnd);
-        let card = screen.card_rect();
-        pos.x = card.left;
-        pos.y = card.top;
-        // A zero width is the shell collapsing the window: keep that.
-        if pos.cx != 0 {
-            pos.cx = card.right - card.left;
-        }
-        pos.cy = card.bottom - card.top;
-        pos.flags &= !SWP_NOMOVE;
-        set_kind(hwnd, Kind::Center);
+    let card = screen.card_rect();
+    let card_size = (card.right - card.left, card.bottom - card.top);
+    let is_center = kind(hwnd) == Some(Kind::Center)
+        || h >= screen.monitor_height() * 6 / 10
+        || (w, h) == card_size;
+
+    if is_center {
+        apply_center_pos(hwnd, pos, &card, size_given, w);
         return;
     }
 
-    if kind(hwnd) == Some(Kind::Center) || h >= screen.monitor_height() / 2 {
+    if h <= 0 || h >= screen.monitor_height() / 2 {
         return;
     }
-    // A banner in the bottom-right corner: same right edge, its card's top under the top bar.
-    let at_right = proposed.right >= screen.work.right - 2;
-    let at_bottom = proposed.bottom >= screen.work.bottom - screen.scale(BANNER_BOTTOM_ZONE);
-    if at_right && at_bottom {
+
+    if let Some(target_y) = reposition_bottom_right_banner(
+        proposed,
+        screen.work,
+        screen.banner_top(),
+        screen.scale(BANNER_BOTTOM_ZONE),
+        screen.scale(32),
+    ) {
         pos.x = proposed.left;
-        pos.y = screen.banner_top();
+        pos.y = target_y;
         pos.flags &= !SWP_NOMOVE;
         if kind(hwnd).is_none() {
             set_kind(hwnd, Kind::Banner { shaped: (0, 0) });
         }
     }
+}
+
+fn apply_center_pos(
+    hwnd: HWND,
+    pos: &mut WINDOWPOS,
+    card: &RECT,
+    size_given: bool,
+    current_w: i32,
+) {
+    disable_transitions(hwnd);
+    pos.x = card.left;
+    pos.y = card.top;
+    // A zero width is the shell collapsing the window: keep that.
+    let collapsing = if size_given {
+        pos.cx == 0
+    } else {
+        current_w == 0
+    };
+    if collapsing {
+        if size_given {
+            pos.cy = card.bottom - card.top;
+        }
+    } else {
+        pos.cx = card.right - card.left;
+        pos.cy = card.bottom - card.top;
+        pos.flags &= !SWP_NOSIZE;
+    }
+    pos.flags &= !SWP_NOMOVE;
+    set_kind(hwnd, Kind::Center);
+}
+
+/// Returns the target `top` under the top bar for a banner/flyout currently proposed in the
+/// bottom-right of `work`, or `None` if it is not in the bottom-right region.
+fn reposition_bottom_right_banner(
+    proposed: RECT,
+    work: RECT,
+    banner_top: i32,
+    bottom_zone: i32,
+    right_margin: i32,
+) -> Option<i32> {
+    let height = proposed.bottom - proposed.top;
+    if height <= 0 {
+        return None;
+    }
+    let at_right = proposed.right >= work.right - right_margin;
+    let work_mid_y = work.top + (work.bottom - work.top) / 2;
+    let in_bottom_region =
+        proposed.bottom >= work.bottom - bottom_zone || proposed.top >= work_mid_y;
+    if !(at_right && in_bottom_region) {
+        return None;
+    }
+    let offset = (work.bottom - proposed.bottom).max(0);
+    let target_y = if offset <= bottom_zone {
+        banner_top
+    } else {
+        (banner_top + offset).min(work.bottom - height)
+    };
+    Some(target_y)
 }
 
 /// Cuts the window to its card once its new size is applied.
@@ -194,9 +255,22 @@ fn ensure_card(hwnd: HWND) {
         return;
     }
 
-    if (w, h) == (card_w, card_h) {
+    if (w, h) == (card_w, card_h) || kind(hwnd) == Some(Kind::Center) {
         disable_transitions(hwnd);
         set_kind(hwnd, Kind::Center);
+        if (r.left, r.top) != (card.left, card.top) {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    card.left,
+                    card.top,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
         let mut bounds = RECT::default();
         let shaped = unsafe { GetWindowRgnBox(hwnd, &mut bounds) } != RGN_ERROR;
         let expected = RECT {
@@ -208,6 +282,34 @@ fn ensure_card(hwnd: HWND) {
         if !shaped || bounds != expected {
             let region = card_region(0, 0, card_w, card_h, screen.scale(CARD_RADIUS));
             unsafe { SetWindowRgn(hwnd, Some(region), true) };
+        }
+        return;
+    }
+
+    if h > 0
+        && h < screen.monitor_height() / 2
+        && let Some(target_y) = reposition_bottom_right_banner(
+            r,
+            screen.work,
+            screen.banner_top(),
+            screen.scale(BANNER_BOTTOM_ZONE),
+            screen.scale(32),
+        )
+        && r.top != target_y
+    {
+        if kind(hwnd).is_none() {
+            set_kind(hwnd, Kind::Banner { shaped: (0, 0) });
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                r.left,
+                target_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
         }
     }
 }
@@ -330,5 +432,93 @@ impl Screen {
     /// Top of a banner's window that puts its card's top level with the center's.
     fn banner_top(&self) -> i32 {
         self.work.top + self.scale(CARD_GAP) - self.scale(BANNER_TOP)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WORK: RECT = RECT {
+        left: 0,
+        top: 28,
+        right: 1920,
+        bottom: 1080,
+    };
+    const BANNER_TOP: i32 = 28 + 8 - 71;
+    const BOTTOM_ZONE: i32 = 80;
+    const RIGHT_MARGIN: i32 = 32;
+
+    #[test]
+    fn repositions_primary_banner_at_bottom_right() {
+        let proposed = RECT {
+            left: 1500,
+            top: 880,
+            right: 1920,
+            bottom: 1068,
+        };
+        assert_eq!(
+            reposition_bottom_right_banner(proposed, WORK, BANNER_TOP, BOTTOM_ZONE, RIGHT_MARGIN),
+            Some(BANNER_TOP)
+        );
+    }
+
+    #[test]
+    fn repositions_stacked_banner_in_bottom_half_keeping_offset() {
+        let proposed = RECT {
+            left: 1500,
+            top: 700,
+            right: 1920,
+            bottom: 868,
+        };
+        assert_eq!(
+            reposition_bottom_right_banner(proposed, WORK, BANNER_TOP, BOTTOM_ZONE, RIGHT_MARGIN),
+            Some(BANNER_TOP + (1080 - 868))
+        );
+    }
+
+    #[test]
+    fn repositions_slightly_inset_right_edge_banner() {
+        let proposed = RECT {
+            left: 1480,
+            top: 880,
+            right: 1900,
+            bottom: 1068,
+        };
+        assert_eq!(
+            reposition_bottom_right_banner(proposed, WORK, BANNER_TOP, BOTTOM_ZONE, RIGHT_MARGIN),
+            Some(BANNER_TOP)
+        );
+    }
+
+    #[test]
+    fn ignores_banner_already_at_top_right_or_on_left() {
+        let already_top = RECT {
+            left: 1500,
+            top: BANNER_TOP,
+            right: 1920,
+            bottom: BANNER_TOP + 188,
+        };
+        assert_eq!(
+            reposition_bottom_right_banner(
+                already_top,
+                WORK,
+                BANNER_TOP,
+                BOTTOM_ZONE,
+                RIGHT_MARGIN
+            ),
+            None
+        );
+
+        let left_side = RECT {
+            left: 0,
+            top: 880,
+            right: 420,
+            bottom: 1068,
+        };
+        assert_eq!(
+            reposition_bottom_right_banner(left_side, WORK, BANNER_TOP, BOTTOM_ZONE, RIGHT_MARGIN),
+            None
+        );
     }
 }

@@ -35,6 +35,7 @@ mod xaml {
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     panic::AssertUnwindSafe,
     sync::OnceLock,
     time::{Duration, Instant},
@@ -53,8 +54,8 @@ use windows::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
                 CWPSTRUCT, CallNextHookEx, GetPropW, IsWindow, KillTimer, RegisterWindowMessageW,
-                RemovePropW, SetPropW, SetTimer, WINDOWPOS, WM_NCDESTROY, WM_TIMER,
-                WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+                RemovePropW, SetPropW, SetTimer, WINDOWPOS, WM_ACTIVATE, WM_NCDESTROY,
+                WM_SHOWWINDOW, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
             },
         },
     },
@@ -82,6 +83,10 @@ thread_local! {
     /// first one attached. Other windows of the thread only get the window subclass.
     static DRIVER: RefCell<Option<Driver>> = const { RefCell::new(None) };
     static LAST_PASS: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// Windows attached on this thread by this copy of the DLL.
+    static ATTACHED: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
+    /// Windows explicitly detached on this thread so auto-attach does not re-attach them.
+    static DETACHED: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
 }
 
 struct Driver {
@@ -105,14 +110,50 @@ pub unsafe extern "system" fn NotificationCenterCallWndProc(
         if let Some(msg) = unsafe { (lparam.0 as *const CWPSTRUCT).as_ref() } {
             if msg.message == attach_message() {
                 let (hwnd, generation) = (msg.hwnd, msg.wParam.0);
-                guard(|| attach(hwnd, generation));
+                guard(|| {
+                    DETACHED.with_borrow_mut(|d| {
+                        d.remove(&(hwnd.0 as isize));
+                    });
+                    attach(hwnd, generation, true);
+                });
             } else if msg.message == detach_message() {
                 let hwnd = msg.hwnd;
-                guard(|| detach(hwnd));
+                guard(|| {
+                    DETACHED.with_borrow_mut(|d| {
+                        d.insert(hwnd.0 as isize);
+                    });
+                    detach(hwnd);
+                });
+            } else if matches!(
+                msg.message,
+                WM_SHOWWINDOW | WM_ACTIVATE | WM_WINDOWPOSCHANGED
+            ) {
+                let hwnd = msg.hwnd;
+                guard(|| {
+                    if auto_attach_needed(hwnd) && window::is_core_window(hwnd) {
+                        attach(hwnd, 0, true);
+                    }
+                });
+            } else if msg.message == WM_WINDOWPOSCHANGING {
+                let hwnd = msg.hwnd;
+                guard(|| {
+                    if auto_attach_needed(hwnd) && window::is_core_window(hwnd) {
+                        // Do not call SetWindowPos inside WH_CALLWNDPROC before subclass_proc
+                        // adjusts the in-flight WINDOWPOS itself.
+                        attach(hwnd, 0, false);
+                    }
+                });
             }
         }
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+fn auto_attach_needed(hwnd: HWND) -> bool {
+    let key = hwnd.0 as isize;
+    let attached = ATTACHED.with_borrow(|a| a.contains(&key));
+    let detached = DETACHED.with_borrow(|d| d.contains(&key));
+    !attached && !detached
 }
 
 fn attach_message() -> u32 {
@@ -132,18 +173,26 @@ fn guard<F: FnOnce()>(f: F) {
 
 /// Attaches the component to `hwnd`. Runs inside a message sent by Seelen from another process,
 /// where Windows refuses outgoing COM calls, so the XAML work waits for the timers.
-fn attach(hwnd: HWND, icons_generation: usize) {
+fn attach(hwnd: HWND, icons_generation: usize, apply_now: bool) {
     if !window::is_core_window(hwnd) {
         return;
     }
     pin_this_module();
-    take_over(hwnd);
-
-    unsafe {
-        let _ = SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0);
-        let _ = SetPropW(hwnd, OWNER_PROP, Some(HANDLE(detach_entry as *mut _)));
+    let key = hwnd.0 as isize;
+    let already_attached = ATTACHED.with_borrow(|a| a.contains(&key));
+    if !already_attached {
+        take_over(hwnd);
+        ATTACHED.with_borrow_mut(|a| {
+            a.insert(key);
+        });
+        unsafe {
+            let _ = SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0);
+            let _ = SetPropW(hwnd, OWNER_PROP, Some(HANDLE(detach_entry as *mut _)));
+        }
     }
-    window::on_attach(hwnd);
+    if apply_now {
+        window::on_attach(hwnd);
+    }
     icons::request(icons_generation);
 
     DRIVER.with_borrow_mut(|driver| {
@@ -162,6 +211,9 @@ fn attach(hwnd: HWND, icons_generation: usize) {
 
 /// Detaches the component from `hwnd`. The XAML keeps its current look until the host restarts.
 fn detach(hwnd: HWND) {
+    ATTACHED.with_borrow_mut(|a| {
+        a.remove(&(hwnd.0 as isize));
+    });
     let mut driver_to_release = None;
     DRIVER.with_borrow_mut(|driver| {
         if driver.as_ref().is_some_and(|d| d.hwnd == hwnd) {
@@ -250,7 +302,12 @@ unsafe extern "system" fn subclass_proc(
             return LRESULT(0);
         }
         WM_NCDESTROY => {
-            guard(|| detach(hwnd));
+            guard(|| {
+                DETACHED.with_borrow_mut(|d| {
+                    d.remove(&(hwnd.0 as isize));
+                });
+                detach(hwnd);
+            });
         }
         _ => {}
     }

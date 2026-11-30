@@ -125,6 +125,12 @@ export class Widget extends WidgetBasics {
         await this.adjustAndSetPosition(desiredPosition.x, desiredPosition.y, alignX, alignY);
       }
 
+      // Sync autosized dimensions at the trigger anchor before showing so the popup appears
+      // already in its final position instead of flashing at an un-adjusted corner/size.
+      if (this.autoSize.enabled) {
+        await this.executeAutoSize();
+      }
+
       // On Windows `show()` also activates a focusable window: a hovered popup must leave the focus
       // where it is, so the user can keep typing in their app.
       if (focusable === hover) {

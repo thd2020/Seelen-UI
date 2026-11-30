@@ -35,6 +35,8 @@ export function adjustPositionByPlacement({
   originX,
   originY,
 }: args): Frame {
+  const anchor = { x, y };
+
   if (originX === Alignment.Center) {
     x -= width / 2;
   } else if (originX === Alignment.End) {
@@ -47,7 +49,7 @@ export function adjustPositionByPlacement({
     y -= height;
   }
 
-  const newFrame = fitIntoMonitor({ x, y, width, height });
+  const newFrame = fitIntoMonitor({ x, y, width, height }, anchor);
   return {
     x: Math.round(newFrame.x),
     y: Math.round(newFrame.y),
@@ -56,8 +58,14 @@ export function adjustPositionByPlacement({
   };
 }
 
-export function fitIntoMonitor({ x, y, width, height }: Frame): Frame {
-  const monitor = monitorFromPoint(Math.round(x), Math.round(y)) || primaryMonitor();
+export function fitIntoMonitor(
+  { x, y, width, height }: Frame,
+  anchor?: { x: number; y: number } | null,
+): Frame {
+  const monitor = (anchor && monitorFromPoint(Math.round(anchor.x), Math.round(anchor.y))) ||
+    monitorFromPoint(Math.round(x + width / 2), Math.round(y + height / 2)) ||
+    monitorFromPoint(Math.round(x), Math.round(y)) ||
+    primaryMonitor();
   if (monitor) {
     width = Math.min(width, monitor.rect.right - monitor.rect.left);
     height = Math.min(height, monitor.rect.bottom - monitor.rect.top);

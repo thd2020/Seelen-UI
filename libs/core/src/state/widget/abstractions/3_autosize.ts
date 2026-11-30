@@ -1,6 +1,6 @@
 import { Alignment } from "@seelen-ui/types";
 import { Mutex } from "../../../utils/async.ts";
-import { fitIntoMonitor } from "../positioning.ts";
+import { adjustPositionByPlacement, fitIntoMonitor } from "../positioning.ts";
 import { Widget_2 } from "./2_triggering.ts";
 
 export class OptimisiticFrame {
@@ -41,6 +41,8 @@ interface AutoSizerState {
   originX?: Alignment | null;
   /** From which side the widget will grow */
   originY?: Alignment | null;
+  /** Anchor point from the most recent trigger so resizes re-anchor without clamp drift */
+  anchor?: { x: number; y: number } | null;
   element: HTMLElement;
   fitOnScreen: boolean;
 }
@@ -63,10 +65,11 @@ export class Widget_3 extends Widget_2 {
     // Disable resizing by the user
     this.window.setResizable(false);
 
-    this.onTrigger(({ alignX, alignY }) => {
+    this.onTrigger(({ desiredPosition, alignX, alignY }) => {
       OPTIMISTIC_FRAME.runExclusive(() => {
         this.autoSize.originX = alignX;
         this.autoSize.originY = alignY;
+        this.autoSize.anchor = desiredPosition ? { ...desiredPosition } : null;
       });
     });
 
@@ -79,37 +82,96 @@ export class Widget_3 extends Widget_2 {
   protected async executeAutoSize(): Promise<void> {
     const guard = await OPTIMISTIC_FRAME.acquire();
     const { x, y, width, height } = guard.value;
+    const measuredWidth = Math.ceil(
+      this.autoSize.element.scrollWidth * globalThis.window.devicePixelRatio,
+    );
+    const measuredHeight = Math.ceil(
+      this.autoSize.element.scrollHeight * globalThis.window.devicePixelRatio,
+    );
 
-    let frame = {
-      x,
-      y,
-      width: Math.ceil(this.autoSize.element.scrollWidth * globalThis.window.devicePixelRatio),
-      height: Math.ceil(this.autoSize.element.scrollHeight * globalThis.window.devicePixelRatio),
-    };
-
-    const widthDiff = frame.width - width;
-    const heightDiff = frame.height - height;
-
-    // Only update if the difference is more than 1px (avoid infinite loops from decimal differences)
-    if (widthDiff === 0 && heightDiff === 0) {
+    if (measuredWidth <= 0 || measuredHeight <= 0) {
       guard.release();
       return;
     }
 
-    if (this.autoSize.originX === Alignment.Center) {
-      frame.x -= widthDiff / 2;
-    } else if (this.autoSize.originX === Alignment.End) {
-      frame.x -= widthDiff;
-    }
+    let frame: { x: number; y: number; width: number; height: number };
 
-    if (this.autoSize.originY === Alignment.Center) {
-      frame.y -= heightDiff / 2;
-    } else if (this.autoSize.originY === Alignment.End) {
-      frame.y -= heightDiff;
-    }
+    if (this.autoSize.anchor) {
+      if (this.autoSize.fitOnScreen) {
+        frame = adjustPositionByPlacement({
+          frame: {
+            x: this.autoSize.anchor.x,
+            y: this.autoSize.anchor.y,
+            width: measuredWidth,
+            height: measuredHeight,
+          },
+          originX: this.autoSize.originX,
+          originY: this.autoSize.originY,
+        });
+      } else {
+        frame = {
+          x: Math.round(
+            this.autoSize.anchor.x -
+              (this.autoSize.originX === Alignment.Center
+                ? measuredWidth / 2
+                : this.autoSize.originX === Alignment.End
+                ? measuredWidth
+                : 0),
+          ),
+          y: Math.round(
+            this.autoSize.anchor.y -
+              (this.autoSize.originY === Alignment.Center
+                ? measuredHeight / 2
+                : this.autoSize.originY === Alignment.End
+                ? measuredHeight
+                : 0),
+          ),
+          width: measuredWidth,
+          height: measuredHeight,
+        };
+      }
 
-    if (this.autoSize.fitOnScreen) {
-      frame = fitIntoMonitor(frame);
+      if (
+        frame.x === x &&
+        frame.y === y &&
+        frame.width === width &&
+        frame.height === height
+      ) {
+        guard.release();
+        return;
+      }
+    } else {
+      frame = {
+        x,
+        y,
+        width: measuredWidth,
+        height: measuredHeight,
+      };
+
+      const widthDiff = frame.width - width;
+      const heightDiff = frame.height - height;
+
+      // Only update if the difference is more than 1px (avoid infinite loops from decimal differences)
+      if (widthDiff === 0 && heightDiff === 0) {
+        guard.release();
+        return;
+      }
+
+      if (this.autoSize.originX === Alignment.Center) {
+        frame.x -= widthDiff / 2;
+      } else if (this.autoSize.originX === Alignment.End) {
+        frame.x -= widthDiff;
+      }
+
+      if (this.autoSize.originY === Alignment.Center) {
+        frame.y -= heightDiff / 2;
+      } else if (this.autoSize.originY === Alignment.End) {
+        frame.y -= heightDiff;
+      }
+
+      if (this.autoSize.fitOnScreen) {
+        frame = fitIntoMonitor(frame);
+      }
     }
 
     try {

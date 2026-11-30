@@ -36,7 +36,7 @@ use windows::{
             HiDpi::GetDpiForWindow,
             WindowsAndMessaging::{
                 EnumThreadWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindowRect, HHOOK,
-                HOOKPROC, PostMessageW, RegisterWindowMessageW, SMTO_ABORTIFHUNG,
+                HOOKPROC, IsWindow, PostMessageW, RegisterWindowMessageW, SMTO_ABORTIFHUNG,
                 SendMessageTimeoutW, SetWindowsHookExW, WH_CALLWNDPROC, WM_HOTKEY,
             },
         },
@@ -239,10 +239,18 @@ impl Shared {
             }
         };
         // never wait on the host while holding the lock
-        if newly && !send(window.handle(), &Messages::get().attach, generation) {
-            log::warn!("The notification host didn't take the attach message");
-            if let Some(injection) = self.injection.lock().as_mut() {
-                injection.forget(window.handle());
+        if newly {
+            if send(window.handle(), &Messages::get().attach, generation) {
+                if let Some(injection) = self.injection.lock().as_mut() {
+                    injection.mark_attached(window.handle());
+                }
+            } else {
+                // UWP hosts are suspended at startup so SMTO_ABORTIFHUNG returns immediately.
+                // Keep the WH_CALLWNDPROC hook installed so the DLL attaches when the host wakes.
+                log::debug!(
+                    "Notification host window 0x{:x} didn't take attach message; keeping hook",
+                    window.handle()
+                );
             }
         }
     }
@@ -250,21 +258,29 @@ impl Shared {
     /// Sends the attach message again to the attached windows, with the current icons.
     fn reattach_all(&self) {
         let generation = self.icons_generation.load(Ordering::SeqCst);
-        let windows = match self.injection.lock().as_ref() {
-            Some(injection) => injection.windows(),
+        let windows = match self.injection.lock().as_mut() {
+            Some(injection) => {
+                injection.prune_dead();
+                injection.windows()
+            }
             None => return,
         };
         for hwnd in windows {
-            send(hwnd, &Messages::get().attach, generation);
+            if send(hwnd, &Messages::get().attach, generation)
+                && let Some(injection) = self.injection.lock().as_mut()
+            {
+                injection.mark_attached(hwnd);
+            }
         }
     }
 
     /// Detaches the component from every window, unhooks the host and restarts it, so it gets
     /// its own look back (Windows starts the host again on demand).
     fn detach_all(&self) {
-        let Some(injection) = self.injection.lock().take() else {
+        let Some(mut injection) = self.injection.lock().take() else {
             return;
         };
+        injection.prune_dead();
         let windows = injection.windows();
         for hwnd in &windows {
             send(*hwnd, &Messages::get().detach, 0);
@@ -317,7 +333,7 @@ impl Injection {
         })
     }
 
-    /// Hooks the window's thread if needed. Returns whether the window is new.
+    /// Hooks the window's thread if needed. Returns whether the window still needs `attach`.
     fn track(&mut self, hwnd: isize) -> Result<bool> {
         let (_pid, thread_id) = WindowsApi::window_thread_process_id(HWND(hwnd as _));
         if thread_id == 0 {
@@ -325,7 +341,8 @@ impl Injection {
             return Ok(false);
         }
         if let Some(thread) = self.threads.get_mut(&thread_id) {
-            return Ok(thread.windows.insert(hwnd));
+            thread.windows.insert(hwnd);
+            return Ok(!thread.attached.contains(&hwnd));
         }
         let hook = unsafe {
             SetWindowsHookExW(
@@ -340,15 +357,36 @@ impl Injection {
             HookedThread {
                 _hook: unsafe { Owned::new(hook) },
                 windows: HashSet::from([hwnd]),
+                attached: HashSet::new(),
             },
         );
         Ok(true)
+    }
+
+    fn mark_attached(&mut self, hwnd: isize) {
+        for thread in self.threads.values_mut() {
+            if thread.windows.contains(&hwnd) {
+                thread.attached.insert(hwnd);
+                break;
+            }
+        }
+    }
+
+    fn prune_dead(&mut self) {
+        self.threads.retain(|_, thread| {
+            thread
+                .windows
+                .retain(|hwnd| unsafe { IsWindow(Some(HWND(*hwnd as _))) }.as_bool());
+            thread.attached.retain(|hwnd| thread.windows.contains(hwnd));
+            !thread.windows.is_empty()
+        });
     }
 
     /// Stops tracking a window, unhooking its thread when it was the last one there.
     fn forget(&mut self, hwnd: isize) {
         self.threads.retain(|_, thread| {
             thread.windows.remove(&hwnd);
+            thread.attached.remove(&hwnd);
             !thread.windows.is_empty()
         });
     }
@@ -364,6 +402,7 @@ impl Injection {
 struct HookedThread {
     _hook: Owned<HHOOK>,
     windows: HashSet<isize>,
+    attached: HashSet<isize>,
 }
 
 /// The registered messages of the protocol.
