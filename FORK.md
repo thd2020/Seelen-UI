@@ -22,7 +22,7 @@ yet, or doesn't want.
   this key, so a build signed with upstream's key, or one without a key, won't start.
 - The updater reads this fork's latest release instead of upstream's, so upstream releases never replace this build.
 - Workflows on `thd` are trimmed to the three this fork uses:
-  - `.github/workflows/ci.yml` runs JS/TS/Deno and Rust format, lint, type-check, and unit tests on PRs and on demand.
+  - `.github/workflows/ci.yml` runs JS/TS and Rust format, lint, type-check, and unit tests on PRs and on demand.
   - `.github/workflows/fork-release.yml` runs `ci.yml`, then builds the x64 NSIS installer on every non-doc/non-extras
     push to `thd` and publishes it as the latest release, versioned as upstream's version plus `-thd.<run number>`.
     Installed copies update from there.
