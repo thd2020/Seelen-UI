@@ -399,6 +399,10 @@ weg:
   import_no_items: No pinned items found in Windows taskbar
   import_success: Successfully imported {{count}} item(s) from Windows taskbar
   items:
+    cycle_windows_trigger:
+      click: On click
+      ctrl_click: On Ctrl + click
+      label: Cycle Open Windows
     gap: Space Between Items
     label: Items
     middle_click_action:

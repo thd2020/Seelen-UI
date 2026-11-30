@@ -1,4 +1,11 @@
-import { HideMode, SeelenWegMode, SeelenWegSide, WegAttentionReveal, WegMiddleClickAction } from "@seelen-ui/lib/types";
+import {
+  HideMode,
+  SeelenWegMode,
+  SeelenWegSide,
+  WegAttentionReveal,
+  WegMiddleClickAction,
+  WegWindowCycleTrigger,
+} from "@seelen-ui/lib/types";
 import { Icon } from "libs/ui/react/components/Icon/index.tsx";
 import { $is_touch_primary } from "libs/ui/react/utils/signals";
 import { Button, InputNumber, message, Select, Switch, Tooltip } from "antd";
@@ -6,7 +13,6 @@ import { useTranslation } from "react-i18next";
 
 import { OptionsFromEnum } from "../../../shared/utils/app.ts";
 import { getWegConfig, importFromWindowsTaskbar, patchWegConfig } from "./application.ts";
-import { getDevTools } from "../../../developer/application.ts";
 
 import { SettingsGroup, SettingsOption, SettingsSubGroup } from "../../../../components/SettingsBox/index.tsx";
 import Compact from "antd/es/space/Compact";
@@ -14,7 +20,6 @@ import Compact from "antd/es/space/Compact";
 export const SeelenWegSettings = () => {
   const settings = getWegConfig();
   const isTouchPrimary = $is_touch_primary.value;
-  const devTools = getDevTools();
 
   const { t } = useTranslation();
 
@@ -219,6 +224,26 @@ export const SeelenWegSettings = () => {
 
       <SettingsGroup>
         <SettingsOption
+          label={t("weg.items.cycle_windows_trigger.label")}
+          action={
+            <Select
+              style={{ width: "160px" }}
+              value={settings.cycleWindowsTrigger}
+              options={[
+                {
+                  value: WegWindowCycleTrigger.Click,
+                  label: t("weg.items.cycle_windows_trigger.click"),
+                },
+                {
+                  value: WegWindowCycleTrigger.CtrlClick,
+                  label: t("weg.items.cycle_windows_trigger.ctrl_click"),
+                },
+              ]}
+              onChange={(value) => patchWegConfig({ cycleWindowsTrigger: value })}
+            />
+          }
+        />
+        <SettingsOption
           label={t("weg.items.middle_click_action.label")}
           action={
             <Select
@@ -240,17 +265,15 @@ export const SeelenWegSettings = () => {
         />
       </SettingsGroup>
 
-      {devTools && (
-        <SettingsGroup>
-          <SettingsOption>
-            <b>{t("weg.show_end_task")}</b>
-            <Switch
-              checked={settings.showEndTask}
-              onChange={(value) => patchWegConfig({ showEndTask: value })}
-            />
-          </SettingsOption>
-        </SettingsGroup>
-      )}
+      <SettingsGroup>
+        <SettingsOption>
+          <div>{t("weg.show_end_task")}</div>
+          <Switch
+            checked={settings.showEndTask}
+            onChange={(value) => patchWegConfig({ showEndTask: value })}
+          />
+        </SettingsOption>
+      </SettingsGroup>
 
       <SettingsGroup>
         <SettingsOption>

@@ -146,6 +146,16 @@ pub enum WegMiddleClickAction {
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(all(feature = "gen-binds", not(feature = "salvo")), derive(ts_rs::TS))]
 #[cfg_attr(all(feature = "gen-binds", not(feature = "salvo")), ts(repr(enum = name)))]
+pub enum WegWindowCycleTrigger {
+    /// Bare left-click cycles open windows; Ctrl+click shows the window preview
+    Click,
+    /// Ctrl+click cycles open windows; bare left-click shows the window preview
+    CtrlClick,
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[cfg_attr(all(feature = "gen-binds", not(feature = "salvo")), derive(ts_rs::TS))]
+#[cfg_attr(all(feature = "gen-binds", not(feature = "salvo")), ts(repr(enum = name)))]
 pub enum WegAttentionReveal {
     /// Keep the dock hidden, only the item is highlighted
     Never,
@@ -209,6 +219,8 @@ pub struct SeelenWegSettings {
     pub show_end_task: bool,
     /// Action to perform when middle-clicking a dock item
     pub middle_click_action: WegMiddleClickAction,
+    /// Whether bare click or Ctrl+click cycles between multiple open windows
+    pub cycle_windows_trigger: WegWindowCycleTrigger,
 }
 
 impl Default for SeelenWegSettings {
@@ -233,6 +245,7 @@ impl Default for SeelenWegSettings {
             show_end_task: false,
             split_windows: false,
             middle_click_action: WegMiddleClickAction::OpenNewInstance,
+            cycle_windows_trigger: WegWindowCycleTrigger::Click,
         }
     }
 }
