@@ -84,7 +84,7 @@
 }
 
 // Every pinned app gets its own item, so the stock tray item only keeps the arrow.
-.ft-bar-item[data-plugin-id='@seelen/tb-system-tray'] button:not(:has(.slu-icon)) {
+.ft-bar-item[data-plugin-id="@seelen/tb-system-tray"] button:not(:has(.slu-icon)) {
   display: none;
 }
 // </tray-icons>

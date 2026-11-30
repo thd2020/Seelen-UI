@@ -50,8 +50,8 @@ A click elsewhere closes the open center just before the click lands; a bell cli
 
 1. In Windhawk, remove the "Windows 11 Notification Center Styler" and "Seelen notification cards" mods (or quit
    Windhawk), and remove the `windhawk.exe -tray-only` and `CenterPlacer.exe` shortcuts from the Startup folder.
-2. Change the bell's `onClick` from `open("seelen-center:toggle")` to the one above, then remove the link:
-   `Remove-Item HKCU:\Software\Classes\seelen-center -Recurse`.
+2. Change the bell's `onClick` from `open("seelen-center:toggle")` to the one above, then remove the link: `Remove-Item
+   HKCU:\Software\Classes\seelen-center -Recurse`.
 3. Sign out and in (or end `ShellExperienceHost.exe` in Task Manager), so the host starts without the old mods.
 
 The old `LocalState\seelen-icons` folder is reused: Seelen replaces its PNG files with the theme's icons.
