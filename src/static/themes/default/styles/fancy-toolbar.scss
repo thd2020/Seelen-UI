@@ -78,3 +78,33 @@
     background-color: var(--slu-std-ui-pressed-overlay);
   }
 }
+
+@keyframes ft-tray-blink {
+  from {
+    outline-color: transparent;
+    background-color: transparent;
+  }
+  to {
+    outline-color: var(--color-orange-500);
+    background-color: var(--color-orange-300);
+  }
+}
+
+.ft-bar-item button[data-blinking="true"] {
+  position: relative;
+  border-radius: calc(var(--config-item-size) * 0.3);
+  outline: 2px solid var(--color-orange-500);
+  outline-offset: -2px;
+  animation: ft-tray-blink 0.55s ease-in-out infinite alternate;
+
+  &::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    width: 6px;
+    height: 6px;
+    border-radius: var(--radius-full);
+    background-color: var(--color-red-500);
+  }
+}

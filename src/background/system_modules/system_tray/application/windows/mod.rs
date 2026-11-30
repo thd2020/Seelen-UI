@@ -1,3 +1,4 @@
+mod blink;
 mod tray_hook_loader;
 mod tray_icon;
 mod util;
@@ -44,6 +45,7 @@ impl SystemTraySystem for WindowsSystemTray {
                 owners: SyncHashMap::new(),
                 images: SyncHashMap::new(),
                 on_event: OnceLock::new(),
+                blink_tx: OnceLock::new(),
             }),
             _loader: None,
         }
@@ -54,6 +56,10 @@ impl SystemTraySystem for WindowsSystemTray {
         F: Fn(SystemTrayEvent) + Send + Sync + 'static,
     {
         let _ = self.state.on_event.set(Box::new(on_event));
+        let _ = self
+            .state
+            .blink_tx
+            .set(blink::spawn_blink_tracking(self.state.clone()));
 
         // Explorer drops the icons of dead windows without notifying the
         // hook, so react to the owner window being destroyed instead.
@@ -132,9 +138,32 @@ pub(super) struct TrayState {
     /// each `HICON` is converted and written only once.
     images: SyncHashMap<String, HashMap<isize, SavedIconImage>>,
     on_event: OnceLock<EventCallback>,
+    blink_tx: OnceLock<crossbeam_channel::Sender<blink::BlinkMsg>>,
 }
 
 impl TrayState {
+    fn notify_blink(&self, msg: blink::BlinkMsg) {
+        if let Some(tx) = self.blink_tx.get() {
+            let _ = tx.send(msg);
+        }
+    }
+
+    fn set_icon_blinking(&self, session_id: &str, blinking: bool) {
+        let changed = self.icons.with_lock(|icons| {
+            let Some(icon) = icons.get_mut(session_id) else {
+                return false;
+            };
+            if icon.is_blinking == blinking {
+                return false;
+            }
+            icon.is_blinking = blinking;
+            true
+        });
+        if changed {
+            self.notify_changed();
+        }
+    }
+
     fn notify_changed(&self) {
         if let Some(on_event) = self.on_event.get() {
             on_event(SystemTrayEvent::Changed);

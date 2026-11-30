@@ -107,6 +107,11 @@ impl NotifyIconData {
             .then_some(self.icon_handle as isize)
     }
 
+    /// `NIF_ICON` with `hIcon == 0` (used by apps like WeChat/WeCom to blink their tray icon).
+    fn icon_cleared(&self) -> bool {
+        self.flags.contains(NIF_ICON) && self.icon_handle == 0
+    }
+
     /// `NIF_MESSAGE`
     fn callback_message(&self) -> Option<u32> {
         self.flags
@@ -135,6 +140,7 @@ impl NotifyIconData {
             guid,
             tooltip: self.tooltip(),
             icon_handle: self.icon_handle(),
+            icon_cleared: self.icon_cleared(),
             callback_message: self.callback_message(),
             version: None,
             is_visible: self.state_bit(NIS_HIDDEN).map(|hidden| !hidden),
@@ -164,6 +170,7 @@ impl From<NotifyIconData> for IconEventData {
             guid,
             tooltip: icon_data.tooltip().filter(|tooltip| !tooltip.is_empty()),
             icon_handle: icon_data.icon_handle(),
+            icon_cleared: icon_data.icon_cleared(),
             callback_message: icon_data.callback_message(),
             version: icon_data.version(),
             is_visible: icon_data.state_bit(NIS_HIDDEN).map(|hidden| !hidden),

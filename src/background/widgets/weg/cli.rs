@@ -34,8 +34,11 @@ fn get_windows_for_item<'a>(
     interactables
         .iter()
         .filter(|w| {
-            if w.umid.is_some() {
-                return item.umid == w.umid;
+            if let Some(w_umid) = w.umid.as_deref() {
+                return item
+                    .umid
+                    .as_deref()
+                    .is_some_and(|item_umid| item_umid.eq_ignore_ascii_case(w_umid));
             }
 
             let win_path = w

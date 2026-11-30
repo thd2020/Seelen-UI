@@ -40,6 +40,12 @@
         font-weight: 600;
         font-size: 0.8rem;
       }
+
+      &[data-blinking="true"] {
+        outline: 2px solid var(--color-orange-500);
+        outline-offset: -2px;
+        background-color: var(--color-orange-200);
+      }
     }
 
     .system-tray-item-pin {

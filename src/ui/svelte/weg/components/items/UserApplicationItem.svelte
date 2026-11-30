@@ -15,7 +15,7 @@
   } from "../../previewWidget.ts";
   import { pickNextWindowToFocus, shouldCycleWindowsOnClick } from "../../windowCycle.ts";
   import { CssHandled } from "libs/ui/svelte/utils/animations.ts";
-  import { getBadge, markAppSeen } from "../../state/badge.svelte.ts";
+  import { getBadge, isTrayBlinkingForItem, markAppSeen } from "../../state/badge.svelte.ts";
   import Icon from "libs/ui/svelte/components/Icon/Icon.svelte";
   import { onDestroy } from "svelte";
 
@@ -28,12 +28,18 @@
 
   const settings = $derived(settingsState.value as any);
 
-  const badge = $derived(getBadge(item, windows));
-
   const itemLabel = $derived(
     settings?.showWindowTitle && windows.length ? windows[0]!.title : null,
   );
   const isFocused = $derived(windows.some((w) => w.id === focused.value?.id));
+  const isTrayBlinking = $derived(isTrayBlinkingForItem(item, windows));
+  const isFlashing = $derived(
+    isTrayBlinking || windows.some((w) => w.attention === WindowAttention.Flashing),
+  );
+  const needsAttention = $derived(
+    isFlashing || windows.some((w) => w.attention === WindowAttention.Highlighted),
+  );
+  const badge = $derived(getBadge(item, windows, needsAttention));
 
   // Opening the app shows the user what its notifications were about, so they no longer count
   // in the badge, while focused and from then on.
@@ -43,10 +49,6 @@
     markAppSeen(focusedItem, true);
     return () => markAppSeen(focusedItem, false);
   });
-  const isFlashing = $derived(windows.some((w) => w.attention === WindowAttention.Flashing));
-  const needsAttention = $derived(
-    isFlashing || windows.some((w) => w.attention === WindowAttention.Highlighted),
-  );
 
   let itemEl: HTMLDivElement | null = $state(null);
   let hoverTimer: ReturnType<typeof setTimeout> | undefined;
@@ -163,10 +165,10 @@
   </div>
 
   {#if badge}
-    <div class="weg-item-badge" transition:CssHandled>
+    <div class="weg-item-badge" class:weg-item-badge-is-dot={badge.type === "dot"} transition:CssHandled>
       {#if badge.type === "count"}
         {badge.count}
-      {:else if badge.type === "color"}
+      {:else if badge.type === "color" || badge.type === "dot"}
         <div class="weg-item-badge-color" style:background-color={badge.color}></div>
       {:else if badge.type === "icon"}
         <Icon name={badge.name} />

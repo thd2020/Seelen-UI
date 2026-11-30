@@ -18,9 +18,11 @@
 @keyframes weg-item-flashing {
   from {
     background-color: transparent;
+    outline-color: transparent;
   }
   to {
     background-color: var(--weg-item-attention-color);
+    outline-color: var(--color-orange-500);
   }
 }
 
@@ -102,7 +104,7 @@
   --item-size-medium: calc(var(--config-item-size) * 2 + var(--config-space-between-items));
   --item-size-large: calc(var(--config-item-size) * 3 + var(--config-space-between-items) * 2);
 
-  --weg-item-attention-color: var(--slu-std-ui-hover-overlay);
+  --weg-item-attention-color: var(--color-orange-300);
 }
 
 .weg-item-overlay {
@@ -129,6 +131,13 @@
     color: var(--slu-std-ui-fg-color);
     font-size: 0.625rem;
     font-weight: 600;
+
+    &.weg-item-badge-is-dot {
+      height: 10px;
+      min-width: 10px;
+      width: 10px;
+      background-color: transparent;
+    }
 
     &:has(img) {
       background-color: transparent;
@@ -216,7 +225,16 @@
     }
 
     &.weg-item-open-sign-attention {
-      background-color: var(--slu-std-ui-color);
+      opacity: 1;
+      background-color: var(--color-orange-500);
+
+      .vertical & {
+        height: 50%;
+      }
+
+      .horizontal & {
+        width: 50%;
+      }
     }
   }
 }
@@ -293,14 +311,22 @@
   .weg-item-attention-indicator {
     position: absolute;
     inset: 0;
+    border-radius: inherit;
     background-color: var(--weg-item-attention-color);
+    opacity: 0.55;
+    outline: 2px solid var(--color-orange-500);
+    outline-offset: -2px;
+    pointer-events: none;
 
     &.weg-item-attention-indicator-flashing {
-      animation: weg-item-flashing 0.5s ease-in-out infinite alternate;
+      opacity: 0.8;
+      animation: weg-item-flashing 0.55s ease-in-out infinite alternate;
     }
   }
 
   .weg-item-icon {
+    position: relative;
+    z-index: 1;
     height: 100%;
     width: unset;
     aspect-ratio: 1/1;

@@ -149,13 +149,11 @@ impl NotificationsSystem for WindowsNotifications {
         let display_info = app_info.DisplayInfo()?;
         let app_umid = app_info.AppUserModelId()?.to_string();
 
-        let manager = self
+        let toast_notifications = self
             .manager
             .as_ref()
-            .ok_or("Notifications not initialized")?;
-        let toast_notifications = manager
-            .History()?
-            .GetHistoryWithId(&app_umid.clone().into())?;
+            .and_then(|manager| manager.History().ok())
+            .and_then(|history| history.GetHistoryWithId(&app_umid.clone().into()).ok());
 
         log::trace!("Loading notification, ID: {id}, AppID: {app_umid}");
         let content = content::toast_content(&notification, toast_notifications, &app_umid)?;
@@ -259,10 +257,16 @@ fn spawn_polling(on_event: EventCallback) -> Result<Arc<AtomicBool>> {
         .into_iter()
         .collect();
 
+    let (wake_tx, wake_rx) = crossbeam_channel::bounded::<()>(1);
+    crate::windows_api::wpn_service::WpnService::subscribe(move |_| {
+        let _ = wake_tx.try_send(());
+    });
+    let _ = crate::windows_api::wpn_service::WpnService::instance();
+
     let flag = running.clone();
     spawn_named_thread("Notification Manager", move || -> Result<()> {
         while flag.load(Ordering::Acquire) {
-            std::thread::sleep(POLL_INTERVAL);
+            let _ = wake_rx.recv_timeout(POLL_INTERVAL);
             // Pause when session is not interactive to reduce CPU usage
             if !crate::platform::session::is_interactive() {
                 continue;

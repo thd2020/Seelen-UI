@@ -170,6 +170,9 @@ pub struct IconEventData {
     pub guid: Option<uuid::Uuid>,
     pub tooltip: Option<String>,
     pub icon_handle: Option<isize>,
+    /// True when `NIF_ICON` was sent with `hIcon == 0` (apps like WeChat/WeCom blinking the tray icon).
+    #[serde(default)]
+    pub icon_cleared: bool,
     pub callback_message: Option<u32>,
     pub version: Option<u32>,
     /// `NIS_HIDDEN` inverted, `None` if the message doesn't change it.
@@ -187,6 +190,7 @@ impl From<TrayIconPatch> for IconEventData {
             guid: patch.guid,
             tooltip: patch.tooltip,
             icon_handle: patch.icon_handle,
+            icon_cleared: patch.icon_cleared,
             callback_message: patch.callback_message,
             version: patch.version,
             is_visible: patch.is_visible,
@@ -208,6 +212,9 @@ pub struct TrayIconPatch {
     pub tooltip: Option<String>,
     /// `NIF_ICON` with a non null `HICON`.
     pub icon_handle: Option<isize>,
+    /// True when `NIF_ICON` was sent with `hIcon == 0` (apps like WeChat/WeCom blinking the tray icon).
+    #[serde(default)]
+    pub icon_cleared: bool,
     /// `NIF_MESSAGE`
     pub callback_message: Option<u32>,
     /// Only set by `NIM_SETVERSION`.
@@ -226,6 +233,7 @@ impl From<IconEventData> for TrayIconPatch {
             guid: data.guid,
             tooltip: data.tooltip,
             icon_handle: data.icon_handle,
+            icon_cleared: data.icon_cleared,
             callback_message: data.callback_message,
             version: data.version,
             is_visible: data.is_visible,

@@ -107,7 +107,7 @@ export function getWindowsForItem(
 
   return windows.filter((w) => {
     if (w.umid) {
-      return item.umid === w.umid;
+      return item.umid?.toLowerCase() === w.umid.toLowerCase();
     }
     const winPath = w.process.path?.toLowerCase() ?? "";
     return winPath !== "" && (itemCommand === winPath || itemPath === winPath);

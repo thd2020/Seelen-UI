@@ -1,6 +1,6 @@
 import type { AppOrFileWegItem } from "../types";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { notifications } from "./getters.svelte";
+import { notifications, trayIcons } from "./getters.svelte";
 import { type AppNotification, BadgeGlyph, type UserAppWindow } from "@seelen-ui/lib/types";
 import type { IconName } from "libs/ui/icons";
 import { untrack } from "svelte";
@@ -51,15 +51,41 @@ type Badge =
   | { type: "count"; count: number }
   | { type: "color"; color: string }
   | { type: "icon"; name: IconName }
-  | { type: "image"; src: string };
+  | { type: "image"; src: string }
+  | { type: "dot"; color: string };
 
-export function getBadge(item: AppOrFileWegItem, windows: UserAppWindow[]): Badge | null {
+export function isTrayBlinkingForItem(item: AppOrFileWegItem, windows: UserAppWindow[]): boolean {
+  const candidates = new Set<string>();
+  const addPath = (path?: string | null) => {
+    const normalized = path?.trim().toLowerCase();
+    if (normalized) {
+      candidates.add(normalized);
+    }
+  };
+  addPath(item.path);
+  addPath(item.relaunch?.command);
+  for (const win of windows) {
+    addPath(win.process.path);
+  }
+  if (candidates.size === 0) {
+    return false;
+  }
+  return trayIcons.value.some(
+    (icon) => icon.isBlinking && candidates.has(icon.executablePath.trim().toLowerCase()),
+  );
+}
+
+export function getBadge(
+  item: AppOrFileWegItem,
+  windows: UserAppWindow[],
+  needsAttention = false,
+): Badge | null {
   // The notifications waiting in the notification center come first, so the badge is the real
   // count of what the app sent. It drops as they are opened or dismissed, and when the user opens
   // the app itself: what it sent until then is seen, even though Windows keeps it in the center.
   const lastSeen = seenAt.get(appKey(item)) ?? 0;
   const notificationsCount = notifications.value.filter(
-    (n) => n.date > lastSeen && isFromApp(n, item),
+    (n) => n.date > lastSeen && isFromApp(n, item, windows),
   ).length;
   if (notificationsCount) {
     return { type: "count", count: Math.min(notificationsCount, 99) };
@@ -90,6 +116,10 @@ export function getBadge(item: AppOrFileWegItem, windows: UserAppWindow[]): Badg
     };
   }
 
+  if (needsAttention) {
+    return { type: "dot", color: "var(--color-red-500)" };
+  }
+
   return null;
 }
 
@@ -98,9 +128,19 @@ export function getBadge(item: AppOrFileWegItem, windows: UserAppWindow[]): Badg
  * app name decides: Windows 10 files tray balloons under Explorer with a per-icon id, and some
  * apps notify under an id other than their window's, so only the name ties them to the app.
  */
-function isFromApp(notification: AppNotification, item: AppOrFileWegItem): boolean {
-  if (item.umid && notification.appUmid === item.umid) {
-    return true;
+function isFromApp(
+  notification: AppNotification,
+  item: AppOrFileWegItem,
+  windows: UserAppWindow[],
+): boolean {
+  const notifUmid = notification.appUmid?.trim().toLowerCase();
+  if (notifUmid) {
+    if (item.umid?.trim().toLowerCase() === notifUmid) {
+      return true;
+    }
+    if (windows.some((w) => w.umid?.trim().toLowerCase() === notifUmid)) {
+      return true;
+    }
   }
   const name = notification.appName.trim().toLowerCase();
   if (!name) {
