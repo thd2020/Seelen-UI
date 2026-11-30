@@ -27,7 +27,9 @@ yet, or doesn't want.
     push to `thd` and publishes it as the latest release, versioned as upstream's version plus `-thd.<run number>`.
     Installed copies update from there.
   - `.github/workflows/sync-upstream.yml` fast-forwards `master` to `upstream/master` daily at 06:00 UTC (and on manual
-    dispatch) without creating merge commits.
+    dispatch) without creating merge commits. It pushes with a write-enabled repository SSH deploy key stored in the
+    `UPSTREAM_SYNC_DEPLOY_KEY` secret because `GITHUB_TOKEN` cannot push upstream commits that modify
+    `.github/workflows/*`.
 
 ## Extras
 
