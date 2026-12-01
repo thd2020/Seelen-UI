@@ -81,18 +81,18 @@ struct PosRewrite {
 }
 
 /// A monitor's areas and scale.
-struct Screen {
-    monitor: RECT,
-    work: RECT,
-    dpi: u32,
+pub(super) struct Screen {
+    pub(super) monitor: RECT,
+    pub(super) work: RECT,
+    pub(super) dpi: u32,
 }
 
 impl Screen {
-    fn for_rect(rect: &RECT) -> Option<Self> {
+    pub(super) fn for_rect(rect: &RECT) -> Option<Self> {
         Self::new(unsafe { MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST) })
     }
 
-    fn for_window(hwnd: HWND) -> Option<Self> {
+    pub(super) fn for_window(hwnd: HWND) -> Option<Self> {
         Self::new(unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) })
     }
 
@@ -115,29 +115,17 @@ impl Screen {
         })
     }
 
-    fn scale(&self, value: i32) -> i32 {
-        (value * self.dpi as i32 + 48) / 96
+    pub(super) fn scale(&self, value: i32) -> i32 {
+        scale_for_dpi(value, self.dpi)
     }
 
-    fn monitor_height(&self) -> i32 {
+    pub(super) fn monitor_height(&self) -> i32 {
         self.monitor.bottom - self.monitor.top
     }
 
     /// The center's card: at the right of the work area, under the top bar.
-    fn card_rect(&self) -> RECT {
-        let (w, h, gap) = (
-            self.scale(CARD_WIDTH),
-            self.scale(CARD_HEIGHT),
-            self.scale(CARD_GAP),
-        );
-        let left = self.work.right - gap - w;
-        let top = self.work.top + gap;
-        RECT {
-            left,
-            top,
-            right: left + w,
-            bottom: top + h,
-        }
+    pub(super) fn card_rect(&self) -> RECT {
+        card_rect_for_work(self.work, self.dpi)
     }
 
     /// Top of a banner's window that puts its card's top level with the center's.
@@ -603,6 +591,27 @@ fn kind(hwnd: HWND) -> Option<Kind> {
 fn set_kind(hwnd: HWND, kind: Kind) {
     if let Ok(mut kinds) = KINDS.lock() {
         kinds.insert(hwnd.0 as isize, kind);
+    }
+}
+
+pub(super) fn scale_for_dpi(value: i32, dpi: u32) -> i32 {
+    (value * dpi as i32 + 48) / 96
+}
+
+/// The center's card rectangle at the right of `work`, under the top bar, scaled by `dpi`.
+pub(super) fn card_rect_for_work(work: RECT, dpi: u32) -> RECT {
+    let (w, h, gap) = (
+        scale_for_dpi(CARD_WIDTH, dpi),
+        scale_for_dpi(CARD_HEIGHT, dpi),
+        scale_for_dpi(CARD_GAP, dpi),
+    );
+    let left = work.right - gap - w;
+    let top = work.top + gap;
+    RECT {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
     }
 }
 

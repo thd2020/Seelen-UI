@@ -4,7 +4,9 @@
 //! loads `sluhk.dll` into the notification host (`ShellExperienceHost.exe`) with a
 //! `WH_CALLWNDPROC` hook on the threads of the host's windows, and then sends each window
 //! [`ATTACH_MESSAGE`]. The component, running on the window's own UI thread, restyles Windows'
-//! notification center as a card under the top bar and its banners to match.
+//! notification center as a card under the top bar and its banners to match. Seelen also loads
+//! `sluhk.dll` into `explorer.exe` (`Shell_TrayWnd`) so the Action Center's DWM slide-in
+//! transition uses the card's bounds instead of animating from full monitor height.
 
 /// Name of the hook procedure exported by `sluhk.dll` for the notification host.
 pub const HOOK_PROC: &str = "NotificationCenterCallWndProc";
@@ -16,6 +18,16 @@ pub const ATTACH_MESSAGE: &str = "SeelenUI.NotificationCenter.Attach";
 
 /// Registered window message that detaches the component from the window it is sent to.
 pub const DETACH_MESSAGE: &str = "SeelenUI.NotificationCenter.Detach";
+
+/// Name of the hook procedure exported by `sluhk.dll` for `explorer.exe`'s transition hook.
+pub const EXPLORER_HOOK_PROC: &str = "NotificationCenterExplorerCallWndProc";
+
+/// Registered window message that attaches the transition hook to `explorer.exe`'s
+/// `Shell_TrayWnd` (`wParam` is Seelen UI's PID for fail-open owner checks).
+pub const EXPLORER_ATTACH_MESSAGE: &str = "SeelenUI.NotificationCenter.ExplorerAttach";
+
+/// Registered window message that detaches the transition hook from `explorer.exe`.
+pub const EXPLORER_DETACH_MESSAGE: &str = "SeelenUI.NotificationCenter.ExplorerDetach";
 
 /// Non-zero `LRESULT` returned by the subclassed host window for [`ATTACH_MESSAGE`], proving
 /// this DLL copy is loaded and actively subclassing the window (unlike `DefWindowProc`'s `0`).

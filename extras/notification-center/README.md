@@ -1,6 +1,7 @@
-> Updated 2026-12-01: The component now hooks `SetWindowPos` (including delay-load IATs) to rewrite `SWP_NOSENDCHANGING`
-> center opens to 396 × 560 with rounded regions and keeps native DWM slide transitions enabled; the bell opens via
-> `ms-actioncenter:` and closes with `Escape`.
+> Updated 2026-12-01: Seelen now also hooks `DwmpTransitionWindowWithRects` (`dwmapi` ordinal `#141`) inside
+> `explorer.exe`'s `twinui.pcshell.dll` alongside `SetWindowPos` in `ShellExperienceHost.exe` so the Action Center
+> slides in smoothly as a fixed `396 × 560` card from the screen edge instead of shrinking from full height; the bell
+> opens via `ms-actioncenter:` and closes with `Escape`.
 >
 > Updated 2026-11-13: Seelen UI does all of this itself now. Windhawk, its two mods, `CenterPlacer.exe` and the scripts
 > are no longer used; see "Moving from the Windhawk setup" below.
@@ -24,18 +25,20 @@ makes Windows' notification center and banners look and sit like part of Seelen:
 
 The code lives in the app itself:
 
-- `src/hook_dll/src/notification_center/` is a component of `sluhk.dll` that runs inside the notification host
-  (`ShellExperienceHost.exe`), on the UI thread of each of its windows. It intercepts `SetWindowPos` via IAT hooks
-  (covering `SWP_NOSENDCHANGING` calls) and `WM_WINDOWPOSCHANGING` to size the center's window to the card, apply its
-  rounded region synchronously, and move banners under the top bar before Windows applies the shell's size, while
-  keeping native DWM slide transitions enabled and restyling the host's XAML (`style.rs` has the rules that used to be
-  `styles.txt`; `cards.rs` the per-card rows).
-- `src/background/system_modules/native_notification_center/` loads the component: it copies `sluhk.dll` into the host's
-  own `LocalState` folder (the only place the sandboxed host can read), hooks the threads of the host's windows so
-  Windows loads it there, and attaches it to each window as it shows. It also copies the active theme's small icons
-  there (`tray-icons/apps.json` and the files it lists; SVG files are drawn as they are, no rendering step).
-- The component pins itself in the host, so it keeps working if Seelen closes, until the host restarts. Turning Seelen's
-  notification popups back on detaches it and restarts the host, which gives Windows' center its own look back.
+- `src/hook_dll/src/notification_center/` is a component of `sluhk.dll` that runs inside both the notification host
+  (`ShellExperienceHost.exe`, on each window's UI thread) and `explorer.exe` (`Shell_TrayWnd`'s UI thread). Inside
+  `ShellExperienceHost.exe`, it intercepts `SetWindowPos` via IAT hooks (covering `SWP_NOSENDCHANGING` calls) and
+  `WM_WINDOWPOSCHANGING` to keep the center at card size with its rounded region and move banners under the top bar,
+  while restyling the XAML (`style.rs` has the rules that used to be `styles.txt`; `cards.rs` the per-card rows). Inside
+  `explorer.exe`, `explorer_transition.rs` patches `twinui.pcshell.dll`'s delay-load import of `dwmapi` ordinal `#141`
+  (`DwmpTransitionWindowWithRects`) so DWM's `CSlideInCharm` storyboard animates the `396 × 560` card sliding from the
+  screen edge instead of shrinking from full monitor height.
+- `src/background/system_modules/native_notification_center/` loads the component into both `ShellExperienceHost.exe`
+  (copying `sluhk.dll` into the host's `LocalState`, hooking host window threads, and copying the active theme's small
+  icons from `tray-icons/apps.json`) and `explorer.exe` (`Shell_TrayWnd`).
+- The component pins itself in each host process and checks Seelen UI's PID on `explorer.exe` transitions so it fails
+  open if Seelen exits. Turning Seelen's notification popups back on detaches the `explorer.exe` hook cleanly and
+  restarts `ShellExperienceHost.exe`, giving Windows' center its own look back.
 
 It is on whenever Seelen's notification popups are off, on Windows 10 only (Windows 11's center is a different one).
 

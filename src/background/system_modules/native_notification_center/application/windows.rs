@@ -7,8 +7,10 @@
 //!   its life (the component pins itself), and a new Seelen build brings a new file instead of
 //!   failing to replace a loaded one.
 //! - A dedicated long-lived worker thread owns the `WH_CALLWNDPROC` hooks on the host's threads
-//!   (Windows unhooks `HHOOK`s automatically if the installing thread exits) so hooks installed
-//!   while the host is suspended remain active until it wakes.
+//!   and `explorer.exe`'s tray thread (Windows unhooks `HHOOK`s automatically if the installing
+//!   thread exits) so hooks installed while the host is suspended remain active until it wakes.
+//! - The explorer hook patches `twinui.pcshell.dll`'s `DwmpTransitionWindowWithRects` so Action
+//!   Center slides smoothly in at card size, and never terminates `explorer.exe` on detach.
 //! - The center opens immediately via `ms-actioncenter:` (using Explorer shell execution with
 //!   a direct `explorer.exe` fallback) and closes an already-open center via `Escape`.
 
@@ -25,8 +27,8 @@ use std::{
 };
 
 use slu_ipc::notification_center::{
-    ATTACH_ACK, ATTACH_MESSAGE, CARD_HEIGHT, DETACH_MESSAGE, HOOK_PROC, HOST_PACKAGE_FAMILY,
-    ICONS_FOLDER,
+    ATTACH_ACK, ATTACH_MESSAGE, CARD_HEIGHT, DETACH_MESSAGE, EXPLORER_ATTACH_MESSAGE,
+    EXPLORER_DETACH_MESSAGE, EXPLORER_HOOK_PROC, HOOK_PROC, HOST_PACKAGE_FAMILY, ICONS_FOLDER,
 };
 use windows::{
     Win32::{
@@ -67,6 +69,7 @@ use crate::{
 
 const HOST_EXE: &str = "ShellExperienceHost.exe";
 const CORE_WINDOW_CLASS: &str = "Windows.UI.Core.CoreWindow";
+const TRAY_WINDOW_CLASS: &str = "Shell_TrayWnd";
 /// Folder in the host's `LocalState` with the copies of the DLL.
 const DLL_FOLDER: &str = "seelen-ui";
 const DLL_NAME: &str = "sluhk.dll";
@@ -108,9 +111,12 @@ impl NativeNotificationCenterSystem for WindowsNativeNotificationCenter {
             WindowEvent::Created => {
                 if hook_shared.enabled.load(Ordering::SeqCst)
                     && !hook_shared.failed.load(Ordering::SeqCst)
-                    && is_host_window(&window)
                 {
-                    let _ = hook_tx.send(WorkerCommand::Attach(window.handle()));
+                    if is_host_window(&window) {
+                        let _ = hook_tx.send(WorkerCommand::Attach(window.handle()));
+                    } else if window.class() == TRAY_WINDOW_CLASS {
+                        let _ = hook_tx.send(WorkerCommand::AttachExplorer(window.handle()));
+                    }
                 }
             }
             WindowEvent::Shown | WindowEvent::Uncloaked => {
@@ -241,6 +247,7 @@ enum WorkerCommand {
     SetEnabled(bool),
     Attach(isize),
     Ensure(isize),
+    AttachExplorer(isize),
     ReattachAll,
     Forget(isize),
 }
@@ -262,11 +269,14 @@ impl Drop for ToggleGuard<'_> {
     }
 }
 
-/// The component loaded in Seelen (to hook with it) and the host threads hooked.
+/// The component loaded in Seelen (to hook with it), the host threads hooked, and the
+/// `explorer.exe` tray thread hooked for Action Center transition rects.
 struct Injection {
     /// Dropped first: unhooking before the module is freed.
     threads: HashMap<u32, HookedThread>,
+    explorer: Option<ExplorerHook>,
     hook_proc: HOOKPROC,
+    explorer_hook_proc: HOOKPROC,
     module: Owned<HMODULE>,
 }
 
@@ -277,23 +287,17 @@ impl Injection {
     fn load() -> Result<Self> {
         let path = prepare_dll()?;
         let module = unsafe { Owned::new(LoadLibraryW(&HSTRING::from(path.as_os_str()))?) };
-        let name = std::ffi::CString::new(HOOK_PROC).map_err(|_| "invalid hook procedure name")?;
-        let proc = unsafe { GetProcAddress(*module, PCSTR(name.as_ptr() as _)) }
-            .ok_or("the hook procedure is missing from the DLL")?;
-        // SAFETY: the export has the HOOKPROC signature.
-        let hook_proc: HOOKPROC = Some(unsafe {
-            std::mem::transmute::<
-                unsafe extern "system" fn() -> isize,
-                unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT,
-            >(proc)
-        });
+        let hook_proc = resolve_hook_proc(*module, HOOK_PROC)?;
+        let explorer_hook_proc = resolve_hook_proc(*module, EXPLORER_HOOK_PROC)?;
         log::info!(
             "Notification center component loaded from {}",
             path.display()
         );
         Ok(Self {
             threads: HashMap::new(),
+            explorer: None,
             hook_proc,
+            explorer_hook_proc,
             module,
         })
     }
@@ -309,18 +313,11 @@ impl Injection {
             thread.windows.insert(hwnd);
             return Ok(!thread.attached.contains(&hwnd));
         }
-        let hook = unsafe {
-            SetWindowsHookExW(
-                WH_CALLWNDPROC,
-                self.hook_proc,
-                Some((*self.module).into()),
-                thread_id,
-            )?
-        };
+        let hook = install_wh_callwndproc(self.hook_proc, *self.module, thread_id)?;
         self.threads.insert(
             thread_id,
             HookedThread {
-                _hook: unsafe { Owned::new(hook) },
+                _hook: hook,
                 windows: HashSet::from([hwnd]),
                 attached: HashSet::new(),
             },
@@ -336,15 +333,7 @@ impl Injection {
             return Ok(false);
         }
         if let Some(thread) = self.threads.get_mut(&thread_id) {
-            let hook = unsafe {
-                SetWindowsHookExW(
-                    WH_CALLWNDPROC,
-                    self.hook_proc,
-                    Some((*self.module).into()),
-                    thread_id,
-                )?
-            };
-            thread._hook = unsafe { Owned::new(hook) };
+            thread._hook = install_wh_callwndproc(self.hook_proc, *self.module, thread_id)?;
             thread.windows.insert(hwnd);
             thread.attached.remove(&hwnd);
             Ok(true)
@@ -370,6 +359,13 @@ impl Injection {
             thread.attached.retain(|hwnd| thread.windows.contains(hwnd));
             !thread.windows.is_empty()
         });
+        if self
+            .explorer
+            .as_ref()
+            .is_some_and(|hook| !unsafe { IsWindow(Some(HWND(hook.hwnd as _))) }.as_bool())
+        {
+            self.explorer = None;
+        }
     }
 
     /// Stops tracking a window, unhooking its thread when it was the last one there.
@@ -379,6 +375,9 @@ impl Injection {
             thread.attached.remove(&hwnd);
             !thread.windows.is_empty()
         });
+        if self.explorer.as_ref().is_some_and(|hook| hook.hwnd == hwnd) {
+            self.explorer = None;
+        }
     }
 
     fn windows(&self) -> Vec<isize> {
@@ -395,10 +394,19 @@ struct HookedThread {
     attached: HashSet<isize>,
 }
 
+struct ExplorerHook {
+    _hook: Owned<HHOOK>,
+    thread_id: u32,
+    hwnd: isize,
+    attached: bool,
+}
+
 /// The registered messages of the protocol.
 struct Messages {
     attach: u32,
     detach: u32,
+    explorer_attach: u32,
+    explorer_detach: u32,
 }
 
 impl Messages {
@@ -407,6 +415,8 @@ impl Messages {
             Messages {
                 attach: RegisterWindowMessageW(&HSTRING::from(ATTACH_MESSAGE)),
                 detach: RegisterWindowMessageW(&HSTRING::from(DETACH_MESSAGE)),
+                explorer_attach: RegisterWindowMessageW(&HSTRING::from(EXPLORER_ATTACH_MESSAGE)),
+                explorer_detach: RegisterWindowMessageW(&HSTRING::from(EXPLORER_DETACH_MESSAGE)),
             }
         });
         &MESSAGES
@@ -423,6 +433,7 @@ fn run_worker(rx: mpsc::Receiver<WorkerCommand>, shared: Arc<Shared>) {
                     for window in host_windows() {
                         attach_window(&mut injection, &shared, window.handle(), false);
                     }
+                    attach_explorer(&mut injection, &shared, None);
                 }
             }
             WorkerCommand::SetEnabled(false) => {
@@ -433,6 +444,9 @@ fn run_worker(rx: mpsc::Receiver<WorkerCommand>, shared: Arc<Shared>) {
             }
             WorkerCommand::Ensure(hwnd) => {
                 attach_window(&mut injection, &shared, hwnd, true);
+            }
+            WorkerCommand::AttachExplorer(hwnd) => {
+                attach_explorer(&mut injection, &shared, Some(hwnd));
             }
             WorkerCommand::ReattachAll => {
                 reattach_all(&mut injection, &shared);
@@ -446,6 +460,46 @@ fn run_worker(rx: mpsc::Receiver<WorkerCommand>, shared: Arc<Shared>) {
     }
 }
 
+fn ensure_injection<'a>(
+    injection: &'a mut Option<Injection>,
+    shared: &Shared,
+) -> Option<&'a mut Injection> {
+    if injection.is_none() {
+        match Injection::load() {
+            Ok(loaded) => *injection = Some(loaded),
+            Err(err) => {
+                log::error!("Can't load the notification center component: {err}");
+                shared.failed.store(true, Ordering::SeqCst);
+                return None;
+            }
+        }
+    }
+    injection.as_mut()
+}
+
+fn resolve_hook_proc(module: HMODULE, symbol: &str) -> Result<HOOKPROC> {
+    let name = std::ffi::CString::new(symbol).map_err(|_| "invalid hook procedure name")?;
+    let proc = unsafe { GetProcAddress(module, PCSTR(name.as_ptr() as _)) }
+        .ok_or_else(|| format!("the hook procedure `{symbol}` is missing from the DLL"))?;
+    // SAFETY: the export has the HOOKPROC signature.
+    Ok(Some(unsafe {
+        std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT,
+        >(proc)
+    }))
+}
+
+fn install_wh_callwndproc(
+    hook_proc: HOOKPROC,
+    module: HMODULE,
+    thread_id: u32,
+) -> Result<Owned<HHOOK>> {
+    let hook =
+        unsafe { SetWindowsHookExW(WH_CALLWNDPROC, hook_proc, Some(module.into()), thread_id)? };
+    Ok(unsafe { Owned::new(hook) })
+}
+
 fn attach_window(
     injection: &mut Option<Injection>,
     shared: &Shared,
@@ -456,17 +510,7 @@ fn attach_window(
         return;
     }
     let generation = shared.icons_generation.load(Ordering::SeqCst);
-    if injection.is_none() {
-        match Injection::load() {
-            Ok(loaded) => *injection = Some(loaded),
-            Err(err) => {
-                log::error!("Can't load the notification center component: {err}");
-                shared.failed.store(true, Ordering::SeqCst);
-                return;
-            }
-        }
-    }
-    let Some(inj) = injection.as_mut() else {
+    let Some(inj) = ensure_injection(injection, shared) else {
         return;
     };
     let newly = match inj.track(hwnd) {
@@ -486,18 +530,115 @@ fn attach_window(
     }
 }
 
+fn attach_explorer(injection: &mut Option<Injection>, shared: &Shared, tray_hwnd: Option<isize>) {
+    if !shared.enabled.load(Ordering::SeqCst) || shared.failed.load(Ordering::SeqCst) {
+        return;
+    }
+    let Some(hwnd) = tray_hwnd.or_else(tray_window_handle) else {
+        return;
+    };
+    let Some(inj) = ensure_injection(injection, shared) else {
+        return;
+    };
+    let (_pid, thread_id) = WindowsApi::window_thread_process_id(HWND(hwnd as _));
+    if thread_id == 0 {
+        return;
+    }
+    let needs_hook = inj.explorer.as_ref().is_none_or(|existing| {
+        existing.hwnd != hwnd
+            || existing.thread_id != thread_id
+            || !unsafe { IsWindow(Some(HWND(existing.hwnd as _))) }.as_bool()
+    });
+    if needs_hook {
+        match install_wh_callwndproc(inj.explorer_hook_proc, *inj.module, thread_id) {
+            Ok(hook) => {
+                inj.explorer = Some(ExplorerHook {
+                    _hook: hook,
+                    thread_id,
+                    hwnd,
+                    attached: false,
+                });
+            }
+            Err(err) => {
+                log::warn!("Can't hook explorer notification transition thread: {err}");
+                return;
+            }
+        }
+    }
+    if inj
+        .explorer
+        .as_ref()
+        .is_some_and(|existing| existing.hwnd == hwnd && existing.attached)
+    {
+        return;
+    }
+
+    let pid = std::process::id() as usize;
+    let attach_msg = Messages::get().explorer_attach;
+    let reply = send_message_reply(hwnd, attach_msg, pid);
+    if !matches!(reply, AttachReply::NotHandled) {
+        record_explorer_attach_reply(inj, hwnd, reply, false);
+        return;
+    }
+
+    log::debug!(
+        "Explorer tray window 0x{hwnd:x} did not acknowledge transition hook; re-hooking thread"
+    );
+    match install_wh_callwndproc(inj.explorer_hook_proc, *inj.module, thread_id) {
+        Ok(hook) => {
+            inj.explorer = Some(ExplorerHook {
+                _hook: hook,
+                thread_id,
+                hwnd,
+                attached: false,
+            });
+            let retry_reply = send_message_reply(hwnd, attach_msg, pid);
+            record_explorer_attach_reply(inj, hwnd, retry_reply, true);
+        }
+        Err(err) => {
+            log::warn!("Failed to re-hook explorer tray window 0x{hwnd:x}: {err}");
+        }
+    }
+}
+
+fn record_explorer_attach_reply(
+    inj: &mut Injection,
+    hwnd: isize,
+    reply: AttachReply,
+    retried: bool,
+) {
+    match reply {
+        AttachReply::Ack => {
+            if let Some(existing) = inj.explorer.as_mut().filter(|hook| hook.hwnd == hwnd) {
+                existing.attached = true;
+            }
+            let suffix = if retried { " after re-hook" } else { "" };
+            log::debug!(
+                "Attached notification center transition hook to explorer (0x{hwnd:x}){suffix}"
+            );
+        }
+        AttachReply::TimedOut => {
+            let phase = if retried { "retry" } else { "attach" };
+            log::debug!("Explorer tray window 0x{hwnd:x} timed out on transition hook {phase}");
+        }
+        AttachReply::NotHandled => {
+            log::warn!("Explorer tray window 0x{hwnd:x} did not acknowledge transition hook");
+        }
+    }
+}
+
 fn reattach_all(injection: &mut Option<Injection>, shared: &Shared) {
     if !shared.enabled.load(Ordering::SeqCst) {
         return;
     }
     let generation = shared.icons_generation.load(Ordering::SeqCst);
-    let Some(inj) = injection.as_mut() else {
-        return;
-    };
-    inj.prune_dead();
-    for hwnd in inj.windows() {
-        send_and_verify_attach(inj, hwnd, generation, true);
+    if let Some(inj) = injection.as_mut() {
+        inj.prune_dead();
+        for hwnd in inj.windows() {
+            send_and_verify_attach(inj, hwnd, generation, true);
+        }
     }
+    attach_explorer(injection, shared, None);
 }
 
 fn detach_all(injection: &mut Option<Injection>) {
@@ -505,10 +646,14 @@ fn detach_all(injection: &mut Option<Injection>) {
         return;
     };
     inj.prune_dead();
+    if let Some(explorer) = inj.explorer.as_ref() {
+        send_message_no_reply(explorer.hwnd, Messages::get().explorer_detach);
+    }
     let windows = inj.windows();
     for hwnd in &windows {
-        send_detach(*hwnd);
+        send_message_no_reply(*hwnd, Messages::get().detach);
     }
+    // Never terminate `explorer.exe`: `windows` holds only `ShellExperienceHost` windows.
     let processes: HashSet<u32> = windows
         .iter()
         .map(|hwnd| Window::from(*hwnd).process_id())
@@ -521,7 +666,8 @@ fn detach_all(injection: &mut Option<Injection>) {
 }
 
 fn send_and_verify_attach(inj: &mut Injection, hwnd: isize, generation: usize, log_ack: bool) {
-    match send_attach(hwnd, generation) {
+    let attach_msg = Messages::get().attach;
+    match send_message_reply(hwnd, attach_msg, generation) {
         AttachReply::Ack => {
             inj.mark_attached(hwnd);
             if log_ack {
@@ -541,7 +687,7 @@ fn send_and_verify_attach(inj: &mut Injection, hwnd: isize, generation: usize, l
                 "Notification host window 0x{hwnd:x} did not acknowledge attach; re-hooking thread"
             );
             match inj.rehook_thread(hwnd) {
-                Ok(true) => match send_attach(hwnd, generation) {
+                Ok(true) => match send_message_reply(hwnd, attach_msg, generation) {
                     AttachReply::Ack => {
                         inj.mark_attached(hwnd);
                         log::debug!(
@@ -578,14 +724,13 @@ fn classify_attach_reply(taken: isize, result: usize) -> AttachReply {
     }
 }
 
-/// Sends `ATTACH_MESSAGE` to a host window and checks whether our subclass acknowledged it.
-fn send_attach(hwnd: isize, generation: usize) -> AttachReply {
+fn send_message_reply(hwnd: isize, message: u32, wparam: usize) -> AttachReply {
     let mut result = 0usize;
     let taken = unsafe {
         SendMessageTimeoutW(
             HWND(hwnd as _),
-            Messages::get().attach,
-            WPARAM(generation),
+            message,
+            WPARAM(wparam),
             LPARAM(0),
             SMTO_ABORTIFHUNG,
             SEND_TIMEOUT_MS,
@@ -595,11 +740,11 @@ fn send_attach(hwnd: isize, generation: usize) -> AttachReply {
     classify_attach_reply(taken.0, result)
 }
 
-fn send_detach(hwnd: isize) {
+fn send_message_no_reply(hwnd: isize, message: u32) {
     let _ = unsafe {
         SendMessageTimeoutW(
             HWND(hwnd as _),
-            Messages::get().detach,
+            message,
             WPARAM(0),
             LPARAM(0),
             SMTO_ABORTIFHUNG,
@@ -607,6 +752,13 @@ fn send_detach(hwnd: isize) {
             None,
         )
     };
+}
+
+fn tray_window_handle() -> Option<isize> {
+    unsafe { FindWindowExW(None, None, w!("Shell_TrayWnd"), None) }
+        .ok()
+        .filter(|hwnd| !hwnd.is_invalid())
+        .map(|hwnd| hwnd.0 as isize)
 }
 
 fn toggle_worker(existing: Option<isize>) {

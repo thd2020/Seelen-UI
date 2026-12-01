@@ -1,5 +1,5 @@
 //! Notification center component, running inside Windows 10's notification host
-//! (`ShellExperienceHost.exe`).
+//! (`ShellExperienceHost.exe`) and `explorer.exe`.
 //!
 //! Seelen UI loads this DLL into the host with a `WH_CALLWNDPROC` hook on the threads of the
 //! host's windows, and sends each window the attach message (see `slu_ipc::notification_center`).
@@ -7,19 +7,24 @@
 //!
 //! - `iat_hook`: patches `SetWindowPos` (including delay-load IATs) inside the host's UI
 //!   DLLs so `SWP_NOSENDCHANGING` calls go through `window` before Win32 applies full-height
-//!   bounds.
+//!   bounds, and patches ordinal `#141` (`DwmpTransitionWindowWithRects`) in `explorer.exe`'s
+//!   `twinui.pcshell.dll`.
+//! - `explorer_transition`: rewrites Action Center's `DwmpTransitionWindowWithRects` rectangles in
+//!   `explorer.exe` so DWM's slide-in storyboard animates as a card from the screen edge instead
+//!   of shrinking from full monitor height.
 //! - `window`: sizes the notification center's window to a card under the top bar and moves the
 //!   banners there too, via `SetWindowPos` and `WM_WINDOWPOSCHANGING` before the shell's size is
 //!   applied, so the window never shows at full height or shrinks after popping out.
 //! - `style`: restyles the center's and banners' XAML as frosted cards.
 //! - `cards`: one card per notification, with its app's icon and name on top.
 //!
-//! The DLL pins itself in the host: Windows unloads hook DLLs when the hook goes away (Seelen
-//! exits or crashes), which would leave the window subclass pointing to unloaded code. Pinned, it
-//! keeps working until the host restarts. A newer copy (another build of Seelen) takes over the
-//! window from the older one through the `OWNER_PROP` window property.
+//! The DLL pins itself in each host process: Windows unloads hook DLLs when the hook goes away
+//! (Seelen exits or crashes), which would leave window subclasses pointing to unloaded code. Pinned,
+//! the host keeps working safely until restart. A newer copy (another build of Seelen) takes over
+//! each window from the older one cleanly.
 
 mod cards;
+mod explorer_transition;
 mod iat_hook;
 mod icons;
 mod style;
@@ -292,7 +297,7 @@ fn take_over(hwnd: HWND) {
 }
 
 /// Keeps this DLL loaded in the host for the rest of the host's life (see the module docs).
-fn pin_this_module() {
+pub(super) fn pin_this_module() {
     static PINNED: OnceLock<()> = OnceLock::new();
     PINNED.get_or_init(|| unsafe {
         let mut module = HMODULE::default();

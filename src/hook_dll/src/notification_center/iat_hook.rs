@@ -1,10 +1,10 @@
-//! Patches `SetWindowPos` slots in the Import Address Tables (regular and delay-load) of the
-//! Windows UI DLLs loaded inside `ShellExperienceHost.exe`.
+//! Patches regular and delay-load Import Address Table (IAT) slots in target Windows UI DLLs
+//! loaded inside `ShellExperienceHost.exe` and `explorer.exe`.
 //!
-//! `Windows.UI.Immersive.dll` calls `SetWindowPos` with `SWP_NOSENDCHANGING` when opening the
-//! Windows 10 Action Center at full monitor height, which bypasses `WM_WINDOWPOSCHANGING` on the
-//! subclassed `CoreWindow`. Intercepting `SetWindowPos` at the IAT lets us rewrite the bounds and
-//! apply the rounded window region before the very first frame is composed.
+//! - `ShellExperienceHost.exe`: hooks `SetWindowPos` across UI DLLs so `SWP_NOSENDCHANGING` calls
+//!   go through `window` before Win32 applies full-height bounds.
+//! - `explorer.exe`: hooks `dwmapi` ordinal `#141` (`DwmpTransitionWindowWithRects`) in
+//!   `twinui.pcshell.dll` so Action Center's open storyboard animates from the card's bounds.
 
 use std::{
     ffi::c_void,
@@ -49,6 +49,15 @@ const HOOK_MODULES: &[PCWSTR] = &[
 pub type SetWindowPosFn =
     unsafe extern "system" fn(HWND, HWND, i32, i32, i32, i32, SET_WINDOW_POS_FLAGS) -> BOOL;
 
+#[derive(Clone, Copy)]
+enum ImportTarget<'a> {
+    Name(&'a [u8]),
+    Ordinal {
+        dll_substr_lower: &'a [u8],
+        ordinal: u16,
+    },
+}
+
 trait PeView {
     fn limit(&self) -> usize;
     fn read_u8(&self, rva: usize) -> Option<u8>;
@@ -89,6 +98,31 @@ trait PeView {
             }
         }
         self.read_u8(rva + target.len()) == Some(0)
+    }
+
+    /// Returns whether the NUL-terminated ASCII string at `rva` contains `needle_lower`.
+    fn contains_ascii_ci(&self, rva: usize, needle_lower: &[u8]) -> bool {
+        if needle_lower.is_empty() || needle_lower.len() >= MAX_IMPORT_NAME_LEN {
+            return false;
+        }
+        let mut buf = [0u8; MAX_IMPORT_NAME_LEN];
+        let mut len = 0usize;
+        while len < MAX_IMPORT_NAME_LEN {
+            let Some(pos) = rva.checked_add(len) else {
+                return false;
+            };
+            let Some(byte) = self.read_u8(pos) else {
+                return false;
+            };
+            if byte == 0 {
+                return buf[..len]
+                    .windows(needle_lower.len())
+                    .any(|window| window == needle_lower);
+            }
+            buf[len] = byte.to_ascii_lowercase();
+            len += 1;
+        }
+        false
     }
 }
 
@@ -218,25 +252,7 @@ pub fn install(hook: SetWindowPosFn) {
     }
     let hook_addr = hook as usize;
     for &module_name in HOOK_MODULES {
-        let Ok(module) = (unsafe { GetModuleHandleW(module_name) }) else {
-            continue;
-        };
-        let Some(view) = (unsafe { LoadedModule::from_hmodule(module) }) else {
-            continue;
-        };
-        for rva in find_import_slots_in(&view, b"SetWindowPos") {
-            let Some(slot_ptr) = view.slot_ptr(rva) else {
-                continue;
-            };
-            // SAFETY: IAT slot is 8-byte aligned inside the module's import table.
-            let slot = unsafe { AtomicUsize::from_ptr(slot_ptr) };
-            if slot.load(Ordering::Acquire) == hook_addr {
-                continue;
-            }
-            patch_slot(slot_ptr, |slot| {
-                slot.store(hook_addr, Ordering::SeqCst);
-            });
-        }
+        install_slots(module_name, ImportTarget::Name(b"SetWindowPos"), hook_addr);
     }
 }
 
@@ -253,38 +269,136 @@ pub fn uninstall(hook: SetWindowPosFn) {
     let hook_addr = hook as usize;
     let real_addr = real as usize;
     for &module_name in HOOK_MODULES {
-        let Ok(module) = (unsafe { GetModuleHandleW(module_name) }) else {
-            continue;
-        };
-        let Some(view) = (unsafe { LoadedModule::from_hmodule(module) }) else {
-            continue;
-        };
-        for rva in find_import_slots_in(&view, b"SetWindowPos") {
-            let Some(slot_ptr) = view.slot_ptr(rva) else {
-                continue;
-            };
-            // SAFETY: IAT slot is 8-byte aligned inside the module's import table.
-            let slot = unsafe { AtomicUsize::from_ptr(slot_ptr) };
-            if slot.load(Ordering::Acquire) != hook_addr {
-                continue;
-            }
-            patch_slot(slot_ptr, |slot| {
-                let _ = slot.compare_exchange(
-                    hook_addr,
-                    real_addr,
-                    Ordering::SeqCst,
-                    Ordering::Acquire,
-                );
-            });
-        }
+        uninstall_slots(
+            module_name,
+            ImportTarget::Name(b"SetWindowPos"),
+            hook_addr,
+            real_addr,
+        );
     }
 }
 
 #[cfg(not(target_arch = "x86_64"))]
 pub fn uninstall(_hook: SetWindowPosFn) {}
 
+/// Patches every regular and RVA-based delay-load IAT slot importing `ordinal` from a DLL whose
+/// name contains `dll_substr_lower` (case-insensitively) inside loaded `module_name`.
 #[cfg(target_arch = "x86_64")]
-fn patch_slot(slot_ptr: *mut usize, update: impl FnOnce(&AtomicUsize)) {
+pub fn install_ordinal(
+    module_name: PCWSTR,
+    dll_substr_lower: &[u8],
+    ordinal: u16,
+    hook_addr: usize,
+) -> bool {
+    install_slots(
+        module_name,
+        ImportTarget::Ordinal {
+            dll_substr_lower,
+            ordinal,
+        },
+        hook_addr,
+    )
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn install_ordinal(
+    _module_name: PCWSTR,
+    _dll_substr_lower: &[u8],
+    _ordinal: u16,
+    _hook_addr: usize,
+) -> bool {
+    false
+}
+
+/// Restores `real_addr` only in matching ordinal IAT slots that still point to `hook_addr`.
+#[cfg(target_arch = "x86_64")]
+pub fn uninstall_ordinal(
+    module_name: PCWSTR,
+    dll_substr_lower: &[u8],
+    ordinal: u16,
+    hook_addr: usize,
+    real_addr: usize,
+) {
+    uninstall_slots(
+        module_name,
+        ImportTarget::Ordinal {
+            dll_substr_lower,
+            ordinal,
+        },
+        hook_addr,
+        real_addr,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn uninstall_ordinal(
+    _module_name: PCWSTR,
+    _dll_substr_lower: &[u8],
+    _ordinal: u16,
+    _hook_addr: usize,
+    _real_addr: usize,
+) {
+}
+
+#[cfg(target_arch = "x86_64")]
+fn install_slots(module_name: PCWSTR, target: ImportTarget<'_>, hook_addr: usize) -> bool {
+    let Ok(module) = (unsafe { GetModuleHandleW(module_name) }) else {
+        return false;
+    };
+    let Some(view) = (unsafe { LoadedModule::from_hmodule(module) }) else {
+        return false;
+    };
+    let mut patched = false;
+    for rva in find_import_slots_in(&view, target) {
+        let Some(slot_ptr) = view.slot_ptr(rva) else {
+            continue;
+        };
+        // SAFETY: IAT slot is 8-byte aligned inside the module's import table.
+        let slot = unsafe { AtomicUsize::from_ptr(slot_ptr) };
+        if slot.load(Ordering::Acquire) == hook_addr {
+            patched = true;
+            continue;
+        }
+        if patch_slot(slot_ptr, |slot| {
+            slot.store(hook_addr, Ordering::SeqCst);
+        }) {
+            patched = true;
+        }
+    }
+    patched
+}
+
+#[cfg(target_arch = "x86_64")]
+fn uninstall_slots(
+    module_name: PCWSTR,
+    target: ImportTarget<'_>,
+    hook_addr: usize,
+    real_addr: usize,
+) {
+    let Ok(module) = (unsafe { GetModuleHandleW(module_name) }) else {
+        return;
+    };
+    let Some(view) = (unsafe { LoadedModule::from_hmodule(module) }) else {
+        return;
+    };
+    for rva in find_import_slots_in(&view, target) {
+        let Some(slot_ptr) = view.slot_ptr(rva) else {
+            continue;
+        };
+        // SAFETY: IAT slot is 8-byte aligned inside the module's import table.
+        let slot = unsafe { AtomicUsize::from_ptr(slot_ptr) };
+        if slot.load(Ordering::Acquire) != hook_addr {
+            continue;
+        }
+        let _ = patch_slot(slot_ptr, |slot| {
+            let _ =
+                slot.compare_exchange(hook_addr, real_addr, Ordering::SeqCst, Ordering::Acquire);
+        });
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn patch_slot(slot_ptr: *mut usize, update: impl FnOnce(&AtomicUsize)) -> bool {
     let mut old = PAGE_PROTECTION_FLAGS::default();
     let ok = unsafe {
         VirtualProtect(
@@ -295,7 +409,7 @@ fn patch_slot(slot_ptr: *mut usize, update: impl FnOnce(&AtomicUsize)) {
         )
     };
     if ok.is_err() {
-        return;
+        return false;
     }
     // SAFETY: VirtualProtect succeeded for `size_of::<usize>()` bytes at `slot_ptr`.
     let slot = unsafe { AtomicUsize::from_ptr(slot_ptr) };
@@ -309,15 +423,29 @@ fn patch_slot(slot_ptr: *mut usize, update: impl FnOnce(&AtomicUsize)) {
             &mut dummy,
         )
     };
+    true
 }
 
 /// Finds the RVA of every PE32+ regular or RVA-based delay-load IAT slot importing `target_name`.
 #[cfg(test)]
 fn find_import_slots(image: &[u8], target_name: &[u8]) -> Vec<usize> {
-    find_import_slots_in(&image, target_name)
+    find_import_slots_in(&image, ImportTarget::Name(target_name))
 }
 
-fn find_import_slots_in<V: PeView>(view: &V, target_name: &[u8]) -> Vec<usize> {
+/// Finds the RVA of every PE32+ regular or RVA-based delay-load IAT slot importing `ordinal`
+/// from a DLL matching `dll_substr_lower`.
+#[cfg(test)]
+fn find_ordinal_import_slots(image: &[u8], dll_substr_lower: &[u8], ordinal: u16) -> Vec<usize> {
+    find_import_slots_in(
+        &image,
+        ImportTarget::Ordinal {
+            dll_substr_lower,
+            ordinal,
+        },
+    )
+}
+
+fn find_import_slots_in<V: PeView>(view: &V, target: ImportTarget<'_>) -> Vec<usize> {
     let mut slots = Vec::new();
     let Some(header) = parse_pe64_header(view) else {
         return slots;
@@ -326,13 +454,13 @@ fn find_import_slots_in<V: PeView>(view: &V, target_name: &[u8]) -> Vec<usize> {
     if header.num_dirs > DIR_IMPORT
         && let Some((imp_rva, _)) = read_data_dir(view, header.data_dir_rva, DIR_IMPORT)
     {
-        collect_regular_imports(view, header.limit, imp_rva, target_name, &mut slots);
+        collect_regular_imports(view, header.limit, imp_rva, target, &mut slots);
     }
 
     if header.num_dirs > DIR_DELAY_IMPORT
         && let Some((delay_rva, _)) = read_data_dir(view, header.data_dir_rva, DIR_DELAY_IMPORT)
     {
-        collect_delay_imports(view, header.limit, delay_rva, target_name, &mut slots);
+        collect_delay_imports(view, header.limit, delay_rva, target, &mut slots);
     }
 
     slots
@@ -378,7 +506,7 @@ fn collect_regular_imports<V: PeView>(
     view: &V,
     limit: usize,
     imp_rva: usize,
-    target_name: &[u8],
+    target: ImportTarget<'_>,
     slots: &mut Vec<usize>,
 ) {
     let mut off = imp_rva;
@@ -407,8 +535,8 @@ fn collect_regular_imports<V: PeView>(
         } else {
             first_thunk
         };
-        if int_rva != 0 && first_thunk != 0 {
-            collect_matching_thunks(view, limit, int_rva, first_thunk, target_name, slots);
+        if int_rva != 0 && first_thunk != 0 && descriptor_matches_target(view, name_rva, target) {
+            collect_matching_thunks(view, limit, int_rva, first_thunk, target, slots);
         }
         let Some(next) = off.checked_add(IMPORT_DESCRIPTOR_SIZE) else {
             break;
@@ -421,7 +549,7 @@ fn collect_delay_imports<V: PeView>(
     view: &V,
     limit: usize,
     delay_rva: usize,
-    target_name: &[u8],
+    target: ImportTarget<'_>,
     slots: &mut Vec<usize>,
 ) {
     let mut off = delay_rva;
@@ -450,8 +578,12 @@ fn collect_delay_imports<V: PeView>(
         if dll_name_rva == 0 {
             break;
         }
-        if (attributes & DELAY_ATTR_RVA_BASED) != 0 && int_rva != 0 && iat_rva != 0 {
-            collect_matching_thunks(view, limit, int_rva, iat_rva, target_name, slots);
+        if (attributes & DELAY_ATTR_RVA_BASED) != 0
+            && int_rva != 0
+            && iat_rva != 0
+            && descriptor_matches_target(view, dll_name_rva, target)
+        {
+            collect_matching_thunks(view, limit, int_rva, iat_rva, target, slots);
         }
         let Some(next) = off.checked_add(DELAY_DESCRIPTOR_SIZE) else {
             break;
@@ -460,12 +592,26 @@ fn collect_delay_imports<V: PeView>(
     }
 }
 
+fn descriptor_matches_target<V: PeView>(
+    view: &V,
+    dll_name_rva: u32,
+    target: ImportTarget<'_>,
+) -> bool {
+    match target {
+        ImportTarget::Name(_) => true,
+        ImportTarget::Ordinal {
+            dll_substr_lower, ..
+        } => usize::try_from(dll_name_rva)
+            .is_ok_and(|rva| view.contains_ascii_ci(rva, dll_substr_lower)),
+    }
+}
+
 fn collect_matching_thunks<V: PeView>(
     view: &V,
     limit: usize,
     int_rva: usize,
     iat_rva: usize,
-    target_name: &[u8],
+    target: ImportTarget<'_>,
     slots: &mut Vec<usize>,
 ) {
     let mut idx = 0usize;
@@ -489,12 +635,20 @@ fn collect_matching_thunks<V: PeView>(
         if val == 0 {
             break;
         }
-        if (val & ORDINAL_FLAG_64) == 0
-            && let Ok(hint_rva) = usize::try_from(val)
-            && hint_rva < limit
-            && let Some(name_rva) = hint_rva.checked_add(2)
-            && view.matches_cstr(name_rva, target_name)
-        {
+        let matched = match target {
+            ImportTarget::Name(target_name) => {
+                (val & ORDINAL_FLAG_64) == 0
+                    && usize::try_from(val)
+                        .ok()
+                        .filter(|&hint_rva| hint_rva < limit)
+                        .and_then(|hint_rva| hint_rva.checked_add(2))
+                        .is_some_and(|name_rva| view.matches_cstr(name_rva, target_name))
+            }
+            ImportTarget::Ordinal { ordinal, .. } => {
+                (val & ORDINAL_FLAG_64) != 0 && (val & 0xFFFF) as u16 == ordinal
+            }
+        };
+        if matched {
             slots.push(slot_rva);
         }
         idx += 1;
@@ -614,5 +768,61 @@ mod tests {
         let dir_rva = 0x80 + 24 + 112;
         put_u32(&mut oob, dir_rva + DIR_IMPORT * 8, 0xFFFF_FFF0);
         assert!(find_import_slots(&oob, b"SetWindowPos").is_empty());
+    }
+
+    #[test]
+    fn finds_ordinal_import_in_regular_and_delay_tables_matching_dll_case_insensitively() {
+        let mut pe = build_pe64_skeleton(0x1000);
+        let dir_rva = 0x80 + 24 + 112;
+
+        // Regular import directory: USER32.dll (#141) + DwMApI.dll (#140, #141)
+        let imp_rva = 0x400;
+        put_u32(&mut pe, dir_rva + DIR_IMPORT * 8, imp_rva as u32);
+        put_u32(&mut pe, dir_rva + DIR_IMPORT * 8 + 4, 60);
+
+        let user32_name = 0x500;
+        pe[user32_name..user32_name + 11].copy_from_slice(b"USER32.dll\0");
+        let user32_int = 0x520;
+        let user32_iat = 0x540;
+        put_u32(&mut pe, imp_rva, user32_int as u32);
+        put_u32(&mut pe, imp_rva + 12, user32_name as u32);
+        put_u32(&mut pe, imp_rva + 16, user32_iat as u32);
+        put_u64(&mut pe, user32_int, ORDINAL_FLAG_64 | 141);
+
+        let dwm_name = 0x560;
+        pe[dwm_name..dwm_name + 11].copy_from_slice(b"DwMApI.dll\0");
+        let dwm_int = 0x580;
+        let dwm_iat = 0x5A0;
+        let d_reg = imp_rva + IMPORT_DESCRIPTOR_SIZE;
+        put_u32(&mut pe, d_reg, dwm_int as u32);
+        put_u32(&mut pe, d_reg + 12, dwm_name as u32);
+        put_u32(&mut pe, d_reg + 16, dwm_iat as u32);
+        put_u64(&mut pe, dwm_int, ORDINAL_FLAG_64 | 140);
+        put_u64(&mut pe, dwm_int + 8, ORDINAL_FLAG_64 | 141);
+
+        // Delay-load import directory: ext-ms-win-dwmapi-ext-l1-1-0.dll (DwmFlush, #140, #141)
+        let delay_rva = 0x700;
+        put_u32(&mut pe, dir_rva + DIR_DELAY_IMPORT * 8, delay_rva as u32);
+        put_u32(&mut pe, dir_rva + DIR_DELAY_IMPORT * 8 + 4, 64);
+
+        let ext_name = 0x780;
+        let ext_bytes = b"ext-ms-win-dwmapi-ext-l1-1-0.dll\0";
+        pe[ext_name..ext_name + ext_bytes.len()].copy_from_slice(ext_bytes);
+        put_hint_name(&mut pe, 0x7C0, b"DwmFlush");
+        let dly_int = 0x800;
+        let dly_iat = 0x840;
+        put_u32(&mut pe, delay_rva, DELAY_ATTR_RVA_BASED);
+        put_u32(&mut pe, delay_rva + 4, ext_name as u32);
+        put_u32(&mut pe, delay_rva + 12, dly_iat as u32);
+        put_u32(&mut pe, delay_rva + 16, dly_int as u32);
+        put_u64(&mut pe, dly_int, 0x7C0);
+        put_u64(&mut pe, dly_int + 8, ORDINAL_FLAG_64 | 140);
+        put_u64(&mut pe, dly_int + 16, ORDINAL_FLAG_64 | 141);
+
+        assert_eq!(
+            find_ordinal_import_slots(&pe, b"dwmapi", 141),
+            vec![dwm_iat + 8, dly_iat + 16]
+        );
+        assert!(find_ordinal_import_slots(&pe, b"", 141).is_empty());
     }
 }
