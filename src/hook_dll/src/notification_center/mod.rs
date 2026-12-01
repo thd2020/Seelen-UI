@@ -5,9 +5,12 @@
 //! host's windows, and sends each window the attach message (see `slu_ipc::notification_center`).
 //! From then on the component runs on the window's own UI thread:
 //!
+//! - `iat_hook`: patches `SetWindowPos` (including delay-load IATs) inside the host's UI
+//!   DLLs so `SWP_NOSENDCHANGING` calls go through `window` before Win32 applies full-height
+//!   bounds.
 //! - `window`: sizes the notification center's window to a card under the top bar and moves the
-//!   banners there too, by adjusting `WM_WINDOWPOSCHANGING` before the shell's size is applied,
-//!   so the window never shows at another size and is never stretched while opening.
+//!   banners there too, via `SetWindowPos` and `WM_WINDOWPOSCHANGING` before the shell's size is
+//!   applied, so the window never shows at full height or shrinks after popping out.
 //! - `style`: restyles the center's and banners' XAML as frosted cards.
 //! - `cards`: one card per notification, with its app's icon and name on top.
 //!
@@ -17,6 +20,7 @@
 //! window from the older one through the `OWNER_PROP` window property.
 
 mod cards;
+mod iat_hook;
 mod icons;
 mod style;
 mod window;
@@ -37,7 +41,10 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
     panic::AssertUnwindSafe,
-    sync::OnceLock,
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -54,12 +61,12 @@ use windows::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
                 CWPSTRUCT, CallNextHookEx, GetPropW, IsWindow, KillTimer, RegisterWindowMessageW,
-                RemovePropW, SetPropW, SetTimer, WINDOWPOS, WM_ACTIVATE, WM_NCDESTROY,
-                WM_SHOWWINDOW, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+                RemovePropW, SET_WINDOW_POS_FLAGS, SetPropW, SetTimer, WINDOWPOS, WM_ACTIVATE,
+                WM_NCDESTROY, WM_SHOWWINDOW, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
             },
         },
     },
-    core::{HSTRING, IInspectable, PCWSTR, Ref, w},
+    core::{BOOL, HSTRING, IInspectable, PCWSTR, Ref, w},
 };
 
 use self::xaml::{FrameworkElement, UIElement, Window};
@@ -77,6 +84,9 @@ const SOON_DELAY_MS: u32 = 40;
 const MIN_PASS_INTERVAL: Duration = Duration::from_millis(40);
 /// Window property holding the detach function of the copy of this DLL attached to the window.
 const OWNER_PROP: PCWSTR = w!("SeelenUI.NotificationCenter.Owner");
+
+static ATTACHED_COUNT: AtomicUsize = AtomicUsize::new(0);
+static IAT_HOOK_READY: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     /// The window of this thread that drives the XAML passes (timers and layout handler), the
@@ -108,6 +118,13 @@ pub unsafe extern "system" fn NotificationCenterCallWndProc(
     if code >= 0 {
         // SAFETY: for WH_CALLWNDPROC, lParam points to a CWPSTRUCT when code >= 0.
         if let Some(msg) = unsafe { (lparam.0 as *const CWPSTRUCT).as_ref() } {
+            if msg.message != detach_message() && !IAT_HOOK_READY.load(Ordering::Acquire) {
+                guard(|| {
+                    pin_this_module();
+                    iat_hook::install(set_window_pos_hook);
+                    IAT_HOOK_READY.store(true, Ordering::Release);
+                });
+            }
             if msg.message == attach_message() {
                 let (hwnd, generation) = (msg.hwnd, msg.wParam.0);
                 guard(|| {
@@ -178,13 +195,15 @@ fn attach(hwnd: HWND, icons_generation: usize, apply_now: bool) {
         return;
     }
     pin_this_module();
+    iat_hook::install(set_window_pos_hook);
+    IAT_HOOK_READY.store(true, Ordering::Release);
     let key = hwnd.0 as isize;
     let already_attached = ATTACHED.with_borrow(|a| a.contains(&key));
     if !already_attached {
         take_over(hwnd);
-        ATTACHED.with_borrow_mut(|a| {
-            a.insert(key);
-        });
+        if ATTACHED.with_borrow_mut(|a| a.insert(key)) {
+            ATTACHED_COUNT.fetch_add(1, Ordering::AcqRel);
+        }
         unsafe {
             let _ = SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, 0);
             let _ = SetPropW(hwnd, OWNER_PROP, Some(HANDLE(detach_entry as *mut _)));
@@ -211,9 +230,7 @@ fn attach(hwnd: HWND, icons_generation: usize, apply_now: bool) {
 
 /// Detaches the component from `hwnd`. The XAML keeps its current look until the host restarts.
 fn detach(hwnd: HWND) {
-    ATTACHED.with_borrow_mut(|a| {
-        a.remove(&(hwnd.0 as isize));
-    });
+    let removed = ATTACHED.with_borrow_mut(|a| a.remove(&(hwnd.0 as isize)));
     let mut driver_to_release = None;
     DRIVER.with_borrow_mut(|driver| {
         if driver.as_ref().is_some_and(|d| d.hwnd == hwnd) {
@@ -233,6 +250,27 @@ fn detach(hwnd: HWND) {
     unsafe {
         let _ = RemoveWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID);
         let _ = RemovePropW(hwnd, OWNER_PROP);
+    }
+    if removed && ATTACHED_COUNT.fetch_sub(1, Ordering::AcqRel) == 1 {
+        IAT_HOOK_READY.store(false, Ordering::Release);
+        iat_hook::uninstall(set_window_pos_hook);
+    }
+}
+
+unsafe extern "system" fn set_window_pos_hook(
+    hwnd: HWND,
+    after: HWND,
+    x: i32,
+    y: i32,
+    cx: i32,
+    cy: i32,
+    flags: SET_WINDOW_POS_FLAGS,
+) -> BOOL {
+    match std::panic::catch_unwind(AssertUnwindSafe(|| {
+        window::on_set_window_pos(hwnd, after, x, y, cx, cy, flags)
+    })) {
+        Ok(ok) => ok,
+        Err(_) => unsafe { iat_hook::call_real_set_window_pos(hwnd, after, x, y, cx, cy, flags) },
     }
 }
 
@@ -279,10 +317,13 @@ unsafe extern "system" fn subclass_proc(
             return LRESULT(ATTACH_ACK as isize);
         }
         WM_WINDOWPOSCHANGING => {
-            // The shell sets the window's size and place in its own handler: adjust after it,
-            // right before Windows applies the change.
-            let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+            // Rewrite before CoreWindow's own handler runs, and clamp again afterwards so any
+            // adjustment made by DefSubclassProc stays within the card bounds.
             // SAFETY: lParam of WM_WINDOWPOSCHANGING points to the WINDOWPOS being applied.
+            if let Some(pos) = unsafe { (lparam.0 as *mut WINDOWPOS).as_mut() } {
+                guard(|| window::on_pos_changing(hwnd, pos));
+            }
+            let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
             if let Some(pos) = unsafe { (lparam.0 as *mut WINDOWPOS).as_mut() } {
                 guard(|| window::on_pos_changing(hwnd, pos));
             }

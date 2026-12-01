@@ -9,9 +9,8 @@
 //! - A dedicated long-lived worker thread owns the `WH_CALLWNDPROC` hooks on the host's threads
 //!   (Windows unhooks `HHOOK`s automatically if the installing thread exits) so hooks installed
 //!   while the host is suspended remain active until it wakes.
-//! - The center opens and closes by sending native Win + A keyboard input (triggering the
-//!   shell's smooth slide transition), verified against the live host window with fallbacks to
-//!   `ms-actioncenter:` and `Escape`.
+//! - The center opens immediately via `ms-actioncenter:` (using Explorer shell execution with
+//!   a direct `explorer.exe` fallback) and closes an already-open center via `Escape`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -39,9 +38,8 @@ use windows::{
         UI::{
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{
-                INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-                KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput,
-                VIRTUAL_KEY, VK_ESCAPE, VK_LWIN,
+                INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
+                MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_ESCAPE,
             },
             WindowsAndMessaging::{
                 FindWindowExW, GetWindowRect, HHOOK, HOOKPROC, IsWindow, RegisterWindowMessageW,
@@ -74,14 +72,6 @@ const DLL_FOLDER: &str = "seelen-ui";
 const DLL_NAME: &str = "sluhk.dll";
 /// How long to wait for the host to take each message.
 const SEND_TIMEOUT_MS: u32 = 2000;
-/// Virtual key code for `'A'` in Win + A.
-const VK_A: VIRTUAL_KEY = VIRTUAL_KEY(0x41);
-/// Time to wait for Win + A to show the center before falling back.
-const OPEN_VERIFY_TIMEOUT: Duration = Duration::from_millis(300);
-/// Time to wait for Win + A to close the center before falling back to Escape.
-const CLOSE_VERIFY_TIMEOUT: Duration = Duration::from_millis(150);
-/// Poll interval while waiting for the center window to reflect a toggle.
-const TOGGLE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 /// A click outside the open center closes it right before the click lands: a toggle within this
 /// time of the center closing is that same click, and leaves it closed.
 const JUST_CLOSED: Duration = Duration::from_millis(600);
@@ -620,69 +610,37 @@ fn send_detach(hwnd: isize) {
 }
 
 fn toggle_worker(existing: Option<isize>) {
-    let shortcut_sent = send_win_a().is_ok();
-
     if let Some(center_hwnd) = existing {
-        if shortcut_sent && wait_until(|| open_center().is_none(), CLOSE_VERIFY_TIMEOUT) {
-            return;
-        }
-        log::debug!("Win+A shortcut did not close notification center; falling back to Escape");
         close_center_with_escape(HWND(center_hwnd as _)).log_error();
     } else {
-        if shortcut_sent && wait_until(|| open_center().is_some(), OPEN_VERIFY_TIMEOUT) {
-            return;
-        }
-        log::debug!(
-            "Win+A shortcut did not open notification center; falling back to ms-actioncenter:"
-        );
-        if let Err(err) = std::process::Command::new("explorer.exe")
-            .arg("ms-actioncenter:")
-            .spawn()
-        {
-            log::error!("Failed to open native notification center via ms-actioncenter: {err}");
-        }
+        open_action_center().log_error();
     }
 }
 
-fn win_a_inputs() -> [INPUT; 4] {
-    [
-        keyboard_input(VK_LWIN, KEYEVENTF_EXTENDEDKEY),
-        keyboard_input(VK_A, KEYBD_EVENT_FLAGS(0)),
-        keyboard_input(VK_A, KEYEVENTF_KEYUP),
-        keyboard_input(VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
-    ]
-}
-
-fn send_win_a() -> Result<()> {
-    let inputs = win_a_inputs();
-    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-    if sent != inputs.len() as u32 {
-        return Err("Failed to send Win+A shortcut to Windows".into());
+fn open_action_center() -> Result<()> {
+    if crate::platform::shell::execute("ms-actioncenter:", None, None, false).is_ok() {
+        return Ok(());
     }
+    std::process::Command::new("explorer.exe")
+        .arg("ms-actioncenter:")
+        .spawn()
+        .map_err(|err| {
+            format!("Failed to open native notification center via ms-actioncenter: {err}")
+        })?;
     Ok(())
 }
 
-fn wait_until(mut predicate: impl FnMut() -> bool, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if predicate() {
-            return true;
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return false;
-        }
-        std::thread::sleep(TOGGLE_POLL_INTERVAL.min(deadline - now));
-    }
+fn escape_inputs() -> [INPUT; 2] {
+    [
+        keyboard_input(VK_ESCAPE, KEYBD_EVENT_FLAGS(0)),
+        keyboard_input(VK_ESCAPE, KEYEVENTF_KEYUP),
+    ]
 }
 
 fn close_center_with_escape(hwnd: HWND) -> Result<()> {
     slu_utils::windows::set_foreground(hwnd.0 as isize)
         .map_err(|err| format!("Failed to focus notification center: {err}"))?;
-    let inputs = [
-        keyboard_input(VK_ESCAPE, KEYBD_EVENT_FLAGS(0)),
-        keyboard_input(VK_ESCAPE, KEYEVENTF_KEYUP),
-    ];
+    let inputs = escape_inputs();
     let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
     if sent != inputs.len() as u32 {
         return Err("Failed to send Escape key to notification center".into());
@@ -818,8 +776,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn win_a_inputs_emit_atomic_press_and_release_sequence() {
-        let inputs = win_a_inputs();
+    fn escape_inputs_press_and_release_escape_key() {
+        let inputs = escape_inputs();
         let summary: Vec<(VIRTUAL_KEY, KEYBD_EVENT_FLAGS)> = unsafe {
             inputs
                 .iter()
@@ -832,10 +790,8 @@ mod tests {
         assert_eq!(
             summary,
             vec![
-                (VK_LWIN, KEYEVENTF_EXTENDEDKEY),
-                (VK_A, KEYBD_EVENT_FLAGS(0)),
-                (VK_A, KEYEVENTF_KEYUP),
-                (VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+                (VK_ESCAPE, KEYBD_EVENT_FLAGS(0)),
+                (VK_ESCAPE, KEYEVENTF_KEYUP),
             ]
         );
     }

@@ -1,3 +1,7 @@
+> Updated 2026-12-01: The component now hooks `SetWindowPos` (including delay-load IATs) to rewrite `SWP_NOSENDCHANGING`
+> center opens to 396 × 560 with rounded regions and keeps native DWM slide transitions enabled; the bell opens via
+> `ms-actioncenter:` and closes with `Escape`.
+>
 > Updated 2026-11-13: Seelen UI does all of this itself now. Windhawk, its two mods, `CenterPlacer.exe` and the scripts
 > are no longer used; see "Moving from the Windhawk setup" below.
 
@@ -21,10 +25,11 @@ makes Windows' notification center and banners look and sit like part of Seelen:
 The code lives in the app itself:
 
 - `src/hook_dll/src/notification_center/` is a component of `sluhk.dll` that runs inside the notification host
-  (`ShellExperienceHost.exe`), on the UI thread of each of its windows. It sizes the center's window to the card and
-  moves the banners under the top bar from the window's own `WM_WINDOWPOSCHANGING`, before Windows applies the shell's
-  size, so the window is never resized while it opens. It turns off the window's DWM transitions, and restyles the
-  host's XAML (`style.rs` has the rules that used to be `styles.txt`; `cards.rs` the per-card rows).
+  (`ShellExperienceHost.exe`), on the UI thread of each of its windows. It intercepts `SetWindowPos` via IAT hooks
+  (covering `SWP_NOSENDCHANGING` calls) and `WM_WINDOWPOSCHANGING` to size the center's window to the card, apply its
+  rounded region synchronously, and move banners under the top bar before Windows applies the shell's size, while
+  keeping native DWM slide transitions enabled and restyling the host's XAML (`style.rs` has the rules that used to be
+  `styles.txt`; `cards.rs` the per-card rows).
 - `src/background/system_modules/native_notification_center/` loads the component: it copies `sluhk.dll` into the host's
   own `LocalState` folder (the only place the sandboxed host can read), hooks the threads of the host's windows so
   Windows loads it there, and attaches it to each window as it shows. It also copies the active theme's small icons
@@ -36,8 +41,8 @@ It is on whenever Seelen's notification popups are off, on Windows 10 only (Wind
 
 ## The top-bar bell
 
-The bell opens and closes Windows' center through the shell's own Win + A handler, like the keyboard shortcut. Use an
-inline toolbar item with the `Notifications` scope:
+The bell opens Windows' center via `ms-actioncenter:` and closes an open center with `Escape`. Use an inline toolbar
+item with the `Notifications` scope:
 
 ```yaml
 badge: "return count > 0 ? count : null"
