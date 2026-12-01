@@ -118,12 +118,20 @@ impl NativeNotificationCenterSystem for WindowsNativeNotificationCenter {
         let hook_tx = tx.clone();
         let hook_shared = self.shared.clone();
         HookManager::subscribe(move |(event, window)| match event {
-            WindowEvent::Created | WindowEvent::Shown | WindowEvent::Uncloaked => {
+            WindowEvent::Created => {
                 if hook_shared.enabled.load(Ordering::SeqCst)
                     && !hook_shared.failed.load(Ordering::SeqCst)
                     && is_host_window(&window)
                 {
                     let _ = hook_tx.send(WorkerCommand::Attach(window.handle()));
+                }
+            }
+            WindowEvent::Shown | WindowEvent::Uncloaked => {
+                if hook_shared.enabled.load(Ordering::SeqCst)
+                    && !hook_shared.failed.load(Ordering::SeqCst)
+                    && is_host_window(&window)
+                {
+                    let _ = hook_tx.send(WorkerCommand::Ensure(window.handle()));
                 }
             }
             WindowEvent::Cloaked | WindowEvent::Hidden => {
@@ -245,6 +253,7 @@ struct Shared {
 enum WorkerCommand {
     SetEnabled(bool),
     Attach(isize),
+    Ensure(isize),
     ReattachAll,
     Forget(isize),
 }
@@ -425,7 +434,7 @@ fn run_worker(rx: mpsc::Receiver<WorkerCommand>, shared: Arc<Shared>) {
             WorkerCommand::SetEnabled(true) => {
                 if shared.enabled.load(Ordering::SeqCst) {
                     for window in host_windows() {
-                        attach_window(&mut injection, &shared, window.handle());
+                        attach_window(&mut injection, &shared, window.handle(), false);
                     }
                 }
             }
@@ -433,7 +442,10 @@ fn run_worker(rx: mpsc::Receiver<WorkerCommand>, shared: Arc<Shared>) {
                 detach_all(&mut injection);
             }
             WorkerCommand::Attach(hwnd) => {
-                attach_window(&mut injection, &shared, hwnd);
+                attach_window(&mut injection, &shared, hwnd, false);
+            }
+            WorkerCommand::Ensure(hwnd) => {
+                attach_window(&mut injection, &shared, hwnd, true);
             }
             WorkerCommand::ReattachAll => {
                 reattach_all(&mut injection, &shared);
@@ -447,7 +459,12 @@ fn run_worker(rx: mpsc::Receiver<WorkerCommand>, shared: Arc<Shared>) {
     }
 }
 
-fn attach_window(injection: &mut Option<Injection>, shared: &Shared, hwnd: isize) {
+fn attach_window(
+    injection: &mut Option<Injection>,
+    shared: &Shared,
+    hwnd: isize,
+    ensure_if_attached: bool,
+) {
     if !shared.enabled.load(Ordering::SeqCst) || shared.failed.load(Ordering::SeqCst) {
         return;
     }
@@ -474,7 +491,11 @@ fn attach_window(injection: &mut Option<Injection>, shared: &Shared, hwnd: isize
         }
     };
     if newly {
-        send_and_verify_attach(inj, hwnd, generation);
+        send_and_verify_attach(inj, hwnd, generation, true);
+    } else if ensure_if_attached {
+        // Reused host windows (e.g. toast banners) still need attach verification on Show/Uncloak
+        // so the subclass runs `on_attach` before painting.
+        send_and_verify_attach(inj, hwnd, generation, false);
     }
 }
 
@@ -488,7 +509,7 @@ fn reattach_all(injection: &mut Option<Injection>, shared: &Shared) {
     };
     inj.prune_dead();
     for hwnd in inj.windows() {
-        send_and_verify_attach(inj, hwnd, generation);
+        send_and_verify_attach(inj, hwnd, generation, true);
     }
 }
 
@@ -512,11 +533,13 @@ fn detach_all(injection: &mut Option<Injection>) {
     }
 }
 
-fn send_and_verify_attach(inj: &mut Injection, hwnd: isize, generation: usize) {
+fn send_and_verify_attach(inj: &mut Injection, hwnd: isize, generation: usize, log_ack: bool) {
     match send_attach(hwnd, generation) {
         AttachReply::Ack => {
             inj.mark_attached(hwnd);
-            log::debug!("Attached notification center component to 0x{hwnd:x}");
+            if log_ack {
+                log::debug!("Attached notification center component to 0x{hwnd:x}");
+            }
         }
         AttachReply::TimedOut => {
             // UWP hosts are suspended at startup so SMTO_ABORTIFHUNG returns immediately.

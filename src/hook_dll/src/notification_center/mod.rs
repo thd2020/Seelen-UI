@@ -293,6 +293,11 @@ unsafe extern "system" fn subclass_proc(
             guard(|| window::on_pos_changed(hwnd));
             return result;
         }
+        WM_SHOWWINDOW => {
+            if wparam.0 != 0 {
+                guard(|| window::on_show(hwnd));
+            }
+        }
         WM_TIMER if wparam.0 == TICK_TIMER_ID => {
             guard(|| pass(hwnd));
             return LRESULT(0);
@@ -319,6 +324,7 @@ unsafe extern "system" fn subclass_proc(
 
 /// One pass over this thread's XAML: restyles it and updates the notification cards.
 fn pass(driver_hwnd: HWND) {
+    window::ensure_known_banners();
     LAST_PASS.set(Some(Instant::now()));
     let Ok(content) = Window::Current().and_then(|w| w.Content()) else {
         return;

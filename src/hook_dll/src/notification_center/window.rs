@@ -27,8 +27,8 @@ use windows::Win32::{
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::{
-            GetClassNameW, GetWindowRect, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_NOZORDER, SetWindowPos, WINDOWPOS,
+            GetClassNameW, GetWindowRect, IsWindow, SET_WINDOW_POS_FLAGS, SWP_NOACTIVATE,
+            SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WINDOWPOS,
         },
     },
 };
@@ -77,10 +77,38 @@ pub fn on_detach(hwnd: HWND) {
     KINDS.with_borrow_mut(|kinds| kinds.remove(&(hwnd.0 as isize)));
 }
 
+pub fn on_show(hwnd: HWND) {
+    ensure_card(hwnd);
+}
+
+/// Re-checks every known toast banner's position and rounded shape (e.g. when a reused banner is
+/// shown via DWM uncloak without emitting a fresh `WM_WINDOWPOSCHANGING`).
+pub fn ensure_known_banners() {
+    let banners: Vec<(isize, (i32, i32))> = KINDS.with_borrow(|kinds| {
+        kinds
+            .iter()
+            .filter_map(|(&hwnd, &kind)| match kind {
+                Kind::Banner { shaped } => Some((hwnd, shaped)),
+                Kind::Center => None,
+            })
+            .collect()
+    });
+    for (hwnd, shaped) in banners {
+        let hwnd = HWND(hwnd as *mut _);
+        if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            ensure_banner(hwnd, Some(shaped));
+        }
+    }
+}
+
+fn should_skip_pos_changing(flags: SET_WINDOW_POS_FLAGS, cx: i32, cy: i32) -> bool {
+    !flags.contains(SWP_NOSIZE) && cx == 0 && cy == 0
+}
+
 /// Adjusts the size and place the window is about to get.
 pub fn on_pos_changing(hwnd: HWND, pos: &mut WINDOWPOS) {
     let size_given = !pos.flags.contains(SWP_NOSIZE);
-    if pos.flags.contains(SWP_HIDEWINDOW) || (size_given && pos.cx == 0 && pos.cy == 0) {
+    if should_skip_pos_changing(pos.flags, pos.cx, pos.cy) {
         return;
     }
 
@@ -101,7 +129,7 @@ pub fn on_pos_changing(hwnd: HWND, pos: &mut WINDOWPOS) {
         right: x + w,
         bottom: y + h,
     };
-    let screen = if w == 0 {
+    let screen = if w == 0 || h == 0 {
         Screen::for_window(hwnd).or_else(|| Screen::for_rect(&proposed))
     } else {
         Screen::for_rect(&proposed)
@@ -202,32 +230,70 @@ fn reposition_bottom_right_banner(
 /// Cuts the window to its card once its new size is applied.
 pub fn on_pos_changed(hwnd: HWND) {
     match kind(hwnd) {
-        Some(Kind::Banner { shaped }) => {
-            let r = window_rect(hwnd);
-            let size = (r.right - r.left, r.bottom - r.top);
-            if size == shaped || size.0 <= 0 || size.1 <= 0 {
-                return;
-            }
-            let Some(screen) = Screen::for_window(hwnd) else {
-                return;
-            };
-            let (side, top, bottom) = (
-                screen.scale(BANNER_SIDE),
-                screen.scale(BANNER_TOP),
-                screen.scale(BANNER_BOTTOM),
-            );
-            let region = card_region(
-                side,
-                top,
-                size.0 - 2 * side,
-                size.1 - top - bottom,
-                screen.scale(BANNER_RADIUS),
-            );
-            unsafe { SetWindowRgn(hwnd, Some(region), true) };
-            set_kind(hwnd, Kind::Banner { shaped: size });
-        }
+        Some(Kind::Banner { shaped }) => ensure_banner(hwnd, Some(shaped)),
         _ => ensure_card(hwnd),
     }
+}
+
+fn ensure_banner(hwnd: HWND, current_shaped: Option<(i32, i32)>) {
+    let Some(screen) = Screen::for_window(hwnd) else {
+        return;
+    };
+    let mut r = window_rect(hwnd);
+    if let Some(target_y) = reposition_bottom_right_banner(
+        r,
+        screen.work,
+        screen.banner_top(),
+        screen.scale(BANNER_BOTTOM_ZONE),
+        screen.scale(32),
+    ) && r.top != target_y
+    {
+        if kind(hwnd).is_none() {
+            set_kind(
+                hwnd,
+                Kind::Banner {
+                    shaped: current_shaped.unwrap_or((0, 0)),
+                },
+            );
+        }
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                r.left,
+                target_y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        r = window_rect(hwnd);
+    }
+
+    let size = (r.right - r.left, r.bottom - r.top);
+    if size.0 <= 0 || size.1 <= 0 {
+        return;
+    }
+    let mut bounds = RECT::default();
+    let has_rgn = unsafe { GetWindowRgnBox(hwnd, &mut bounds) } != RGN_ERROR;
+    if current_shaped == Some(size) && has_rgn {
+        return;
+    }
+
+    let (side, top, bottom) = (
+        screen.scale(BANNER_SIDE),
+        screen.scale(BANNER_TOP),
+        screen.scale(BANNER_BOTTOM),
+    );
+    let region = card_region(
+        side,
+        top,
+        size.0 - 2 * side,
+        size.1 - top - bottom,
+        screen.scale(BANNER_RADIUS),
+    );
+    unsafe { SetWindowRgn(hwnd, Some(region), true) };
+    set_kind(hwnd, Kind::Banner { shaped: size });
 }
 
 /// Makes the center's window the card if it is at the shell's full height, and gives a card-sized
@@ -276,46 +342,40 @@ fn ensure_card(hwnd: HWND) {
                 );
             }
         }
-        let mut bounds = RECT::default();
-        let shaped = unsafe { GetWindowRgnBox(hwnd, &mut bounds) } != RGN_ERROR;
-        let expected = RECT {
-            left: 0,
-            top: 0,
-            right: card_w,
-            bottom: card_h,
-        };
-        if !shaped || bounds != expected {
-            let region = card_region(0, 0, card_w, card_h, screen.scale(CARD_RADIUS));
-            unsafe { SetWindowRgn(hwnd, Some(region), true) };
+        if w > 0 && h > 0 {
+            let mut bounds = RECT::default();
+            let shaped = unsafe { GetWindowRgnBox(hwnd, &mut bounds) } != RGN_ERROR;
+            let expected = RECT {
+                left: 0,
+                top: 0,
+                right: card_w,
+                bottom: card_h,
+            };
+            if !shaped || bounds != expected {
+                let region = card_region(0, 0, card_w, card_h, screen.scale(CARD_RADIUS));
+                unsafe { SetWindowRgn(hwnd, Some(region), true) };
+            }
         }
+        return;
+    }
+
+    if let Some(Kind::Banner { shaped }) = kind(hwnd) {
+        ensure_banner(hwnd, Some(shaped));
         return;
     }
 
     if h > 0
         && h < screen.monitor_height() / 2
-        && let Some(target_y) = reposition_bottom_right_banner(
+        && reposition_bottom_right_banner(
             r,
             screen.work,
             screen.banner_top(),
             screen.scale(BANNER_BOTTOM_ZONE),
             screen.scale(32),
         )
-        && r.top != target_y
+        .is_some()
     {
-        if kind(hwnd).is_none() {
-            set_kind(hwnd, Kind::Banner { shaped: (0, 0) });
-        }
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                r.left,
-                target_y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
+        ensure_banner(hwnd, None);
     }
 }
 
@@ -525,5 +585,15 @@ mod tests {
             reposition_bottom_right_banner(left_side, WORK, BANNER_TOP, BOTTOM_ZONE, RIGHT_MARGIN),
             None
         );
+    }
+
+    #[test]
+    fn skips_pos_changing_only_for_zero_sized_updates() {
+        use windows::Win32::UI::WindowsAndMessaging::SWP_HIDEWINDOW;
+
+        assert!(should_skip_pos_changing(SET_WINDOW_POS_FLAGS(0), 0, 0));
+        assert!(!should_skip_pos_changing(SWP_NOSIZE, 0, 0));
+        assert!(!should_skip_pos_changing(SWP_HIDEWINDOW, 400, 188));
+        assert!(!should_skip_pos_changing(SWP_HIDEWINDOW | SWP_NOSIZE, 0, 0));
     }
 }
