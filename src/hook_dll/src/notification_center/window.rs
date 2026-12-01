@@ -176,7 +176,7 @@ fn apply_center_pos(
     size_given: bool,
     current_w: i32,
 ) {
-    disable_transitions(hwnd);
+    restore_transitions(hwnd);
     pos.x = card.left;
     pos.y = card.top;
     // A zero width is the shell collapsing the window: keep that.
@@ -309,7 +309,7 @@ fn ensure_card(hwnd: HWND) {
     let (card_w, card_h) = (card.right - card.left, card.bottom - card.top);
 
     if h >= screen.monitor_height() * 6 / 10 {
-        disable_transitions(hwnd);
+        restore_transitions(hwnd);
         set_kind(hwnd, Kind::Center);
         unsafe {
             let _ = SetWindowPos(
@@ -327,7 +327,7 @@ fn ensure_card(hwnd: HWND) {
     }
 
     if (w, h) == (card_w, card_h) || kind(hwnd) == Some(Kind::Center) {
-        disable_transitions(hwnd);
+        restore_transitions(hwnd);
         set_kind(hwnd, Kind::Center);
         if (r.left, r.top) != (card.left, card.top) {
             unsafe {
@@ -379,9 +379,9 @@ fn ensure_card(hwnd: HWND) {
     }
 }
 
-/// Turns off DWM's transitions (the open/close zoom and fade) for the window.
-fn disable_transitions(hwnd: HWND) {
-    let disabled = BOOL::from(true);
+/// Keeps Windows' native slide transitions enabled for the notification center window.
+fn restore_transitions(hwnd: HWND) {
+    let disabled = BOOL::from(false);
     unsafe {
         let _ = DwmSetWindowAttribute(
             hwnd,

@@ -9,8 +9,9 @@
 //! - A dedicated long-lived worker thread owns the `WH_CALLWNDPROC` hooks on the host's threads
 //!   (Windows unhooks `HHOOK`s automatically if the installing thread exits) so hooks installed
 //!   while the host is suspended remain active until it wakes.
-//! - The center opens and closes through the shell's own Win + A hotkey handler when supported,
-//!   verified against the live host window with fallbacks to `ms-actioncenter:` and `Escape`.
+//! - The center opens and closes by sending native Win + A keyboard input (triggering the
+//!   shell's smooth slide transition), verified against the live host window with fallbacks to
+//!   `ms-actioncenter:` and `Escape`.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -38,17 +39,17 @@ use windows::{
         UI::{
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{
-                INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
-                MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_ESCAPE,
+                INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+                KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput,
+                VIRTUAL_KEY, VK_ESCAPE, VK_LWIN,
             },
             WindowsAndMessaging::{
-                EnumThreadWindows, FindWindowExW, FindWindowW, GetClassNameW, GetWindowRect, HHOOK,
-                HOOKPROC, IsWindow, PostMessageW, RegisterWindowMessageW, SMTO_ABORTIFHUNG,
-                SendMessageTimeoutW, SetWindowsHookExW, WH_CALLWNDPROC, WM_HOTKEY,
+                FindWindowExW, GetWindowRect, HHOOK, HOOKPROC, IsWindow, RegisterWindowMessageW,
+                SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetWindowsHookExW, WH_CALLWNDPROC,
             },
         },
     },
-    core::{BOOL, HSTRING, PCSTR, w},
+    core::{HSTRING, PCSTR, w},
 };
 use windows_core::Owned;
 
@@ -73,15 +74,11 @@ const DLL_FOLDER: &str = "seelen-ui";
 const DLL_NAME: &str = "sluhk.dll";
 /// How long to wait for the host to take each message.
 const SEND_TIMEOUT_MS: u32 = 2000;
-/// The shell's id for its Win + A (notification center) hotkey.
-const NOTIFICATION_CENTER_HOTKEY: usize = 500;
-/// `MOD_WIN` modifier in `WM_HOTKEY` `lParam`.
-const HOTKEY_MOD_WIN: u16 = 0x0008;
-/// `'A'` virtual key in `WM_HOTKEY` `lParam`.
-const HOTKEY_VK_A: u16 = 0x41;
-/// Time to wait for the shell hotkey to show the center before falling back.
-const OPEN_VERIFY_TIMEOUT: Duration = Duration::from_millis(250);
-/// Time to wait for the shell hotkey to close the center before falling back to Escape.
+/// Virtual key code for `'A'` in Win + A.
+const VK_A: VIRTUAL_KEY = VIRTUAL_KEY(0x41);
+/// Time to wait for Win + A to show the center before falling back.
+const OPEN_VERIFY_TIMEOUT: Duration = Duration::from_millis(300);
+/// Time to wait for Win + A to close the center before falling back to Escape.
 const CLOSE_VERIFY_TIMEOUT: Duration = Duration::from_millis(150);
 /// Poll interval while waiting for the center window to reflect a toggle.
 const TOGGLE_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -623,21 +620,20 @@ fn send_detach(hwnd: isize) {
 }
 
 fn toggle_worker(existing: Option<isize>) {
-    let lparam = hotkey_lparam(HOTKEY_MOD_WIN, HOTKEY_VK_A);
-    let hotkey_posted = invoke_shell_hotkey(NOTIFICATION_CENTER_HOTKEY, lparam).is_ok();
+    let shortcut_sent = send_win_a().is_ok();
 
     if let Some(center_hwnd) = existing {
-        if hotkey_posted && wait_until(|| open_center().is_none(), CLOSE_VERIFY_TIMEOUT) {
+        if shortcut_sent && wait_until(|| open_center().is_none(), CLOSE_VERIFY_TIMEOUT) {
             return;
         }
-        log::debug!("Shell hotkey did not close notification center; falling back to Escape");
+        log::debug!("Win+A shortcut did not close notification center; falling back to Escape");
         close_center_with_escape(HWND(center_hwnd as _)).log_error();
     } else {
-        if hotkey_posted && wait_until(|| open_center().is_some(), OPEN_VERIFY_TIMEOUT) {
+        if shortcut_sent && wait_until(|| open_center().is_some(), OPEN_VERIFY_TIMEOUT) {
             return;
         }
         log::debug!(
-            "Shell hotkey did not open notification center; falling back to ms-actioncenter:"
+            "Win+A shortcut did not open notification center; falling back to ms-actioncenter:"
         );
         if let Err(err) = std::process::Command::new("explorer.exe")
             .arg("ms-actioncenter:")
@@ -646,6 +642,24 @@ fn toggle_worker(existing: Option<isize>) {
             log::error!("Failed to open native notification center via ms-actioncenter: {err}");
         }
     }
+}
+
+fn win_a_inputs() -> [INPUT; 4] {
+    [
+        keyboard_input(VK_LWIN, KEYEVENTF_EXTENDEDKEY),
+        keyboard_input(VK_A, KEYBD_EVENT_FLAGS(0)),
+        keyboard_input(VK_A, KEYEVENTF_KEYUP),
+        keyboard_input(VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+    ]
+}
+
+fn send_win_a() -> Result<()> {
+    let inputs = win_a_inputs();
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        return Err("Failed to send Win+A shortcut to Windows".into());
+    }
+    Ok(())
 }
 
 fn wait_until(mut predicate: impl FnMut() -> bool, timeout: Duration) -> bool {
@@ -689,10 +703,6 @@ fn keyboard_input(key: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
             },
         },
     }
-}
-
-fn hotkey_lparam(modifiers: u16, vk: u16) -> LPARAM {
-    LPARAM(((usize::from(vk) << 16) | usize::from(modifiers)) as isize)
 }
 
 fn is_host_window(window: &Window) -> bool {
@@ -742,38 +752,6 @@ fn is_center_sized(hwnd: HWND) -> bool {
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as i32;
     let card_height = CARD_HEIGHT * dpi / 96;
     rect.bottom - rect.top >= card_height - 2
-}
-
-/// Runs a hotkey of the shell (the `WM_HOTKEY` ids explorer registers for its Win + key
-/// shortcuts), the same way the keyboard shortcut does.
-fn invoke_shell_hotkey(id: usize, lparam: LPARAM) -> Result<()> {
-    let shell = unsafe { FindWindowW(w!("ApplicationManager_ImmersiveShellWindow"), None)? };
-    let (_pid, thread_id) = WindowsApi::window_thread_process_id(shell);
-
-    unsafe extern "system" fn collect(hwnd: HWND, found: LPARAM) -> BOOL {
-        let mut class = [0u16; 16];
-        let len = unsafe { GetClassNameW(hwnd, &mut class) };
-        if String::from_utf16_lossy(&class[..len.max(0) as usize]) == "WorkerW" {
-            // SAFETY: `found` is the Vec passed below, alive for the whole enumeration.
-            unsafe { (*(found.0 as *mut Vec<HWND>)).push(hwnd) };
-        }
-        true.into()
-    }
-    let mut workers: Vec<HWND> = Vec::new();
-    unsafe {
-        let _ = EnumThreadWindows(
-            thread_id,
-            Some(collect),
-            LPARAM(&mut workers as *mut Vec<HWND> as isize),
-        );
-    }
-    if workers.is_empty() {
-        return Err("the shell's hotkey window was not found".into());
-    }
-    for worker in workers {
-        unsafe { PostMessageW(Some(worker), WM_HOTKEY, WPARAM(id), lparam)? };
-    }
-    Ok(())
 }
 
 /// The host's own `LocalState` folder, the only place outside its install it can read.
@@ -840,8 +818,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hotkey_lparam_packs_modifiers_and_vk() {
-        assert_eq!(hotkey_lparam(0x0008, 0x41).0, 0x0041_0008);
+    fn win_a_inputs_emit_atomic_press_and_release_sequence() {
+        let inputs = win_a_inputs();
+        let summary: Vec<(VIRTUAL_KEY, KEYBD_EVENT_FLAGS)> = unsafe {
+            inputs
+                .iter()
+                .map(|input| {
+                    assert_eq!(input.r#type, INPUT_KEYBOARD);
+                    (input.Anonymous.ki.wVk, input.Anonymous.ki.dwFlags)
+                })
+                .collect()
+        };
+        assert_eq!(
+            summary,
+            vec![
+                (VK_LWIN, KEYEVENTF_EXTENDEDKEY),
+                (VK_A, KEYBD_EVENT_FLAGS(0)),
+                (VK_A, KEYEVENTF_KEYUP),
+                (VK_LWIN, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP),
+            ]
+        );
     }
 
     #[test]
