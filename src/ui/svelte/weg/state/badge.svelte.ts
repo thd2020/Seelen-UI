@@ -1,7 +1,7 @@
 import type { AppOrFileWegItem } from "../types";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { notifications, trayIcons } from "./getters.svelte";
-import { type AppNotification, BadgeGlyph, type UserAppWindow } from "@seelen-ui/lib/types";
+import { type AppNotification, BadgeGlyph, type SysTrayIcon, type UserAppWindow } from "@seelen-ui/lib/types";
 import type { IconName } from "libs/ui/icons";
 import { untrack } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
@@ -54,7 +54,7 @@ type Badge =
   | { type: "image"; src: string }
   | { type: "dot"; color: string };
 
-export function isTrayBlinkingForItem(item: AppOrFileWegItem, windows: UserAppWindow[]): boolean {
+export function findBlinkingTrayIcon(item: AppOrFileWegItem, windows: UserAppWindow[]): SysTrayIcon | null {
   const candidates = new Set<string>();
   const addPath = (path?: string | null) => {
     const normalized = path?.trim().toLowerCase();
@@ -68,11 +68,17 @@ export function isTrayBlinkingForItem(item: AppOrFileWegItem, windows: UserAppWi
     addPath(win.process.path);
   }
   if (candidates.size === 0) {
-    return false;
+    return null;
   }
-  return trayIcons.value.some(
-    (icon) => icon.isBlinking && candidates.has(icon.executablePath.trim().toLowerCase()),
+  return (
+    trayIcons.value.find(
+      (icon) => icon.isBlinking && candidates.has(icon.executablePath.trim().toLowerCase()),
+    ) ?? null
   );
+}
+
+export function isTrayBlinkingForItem(item: AppOrFileWegItem, windows: UserAppWindow[]): boolean {
+  return findBlinkingTrayIcon(item, windows) !== null;
 }
 
 export function getBadge(
