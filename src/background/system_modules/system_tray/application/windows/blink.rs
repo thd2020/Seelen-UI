@@ -16,36 +16,33 @@ const BLINK_END_GRACE: Duration = Duration::from_millis(1800);
 /// Maximum gap between two handle swaps to treat them as part of an active blink cycle.
 const TOGGLE_MAX_GAP: Duration = Duration::from_millis(1200);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BlinkChange {
+    pub session_id: String,
+    pub blinking: bool,
+    /// True when this blink session used `icon_cleared` (`hIcon == NULL`), the pattern
+    /// used by IM apps like WeChat/WeCom rather than animated status spinners.
+    pub from_clear: bool,
+    /// True when the blink ended due to an explicit user click on the tray icon.
+    pub by_user_action: bool,
+}
+
 pub(super) enum BlinkMsg {
     Cleared(String),
     Handle(String, isize),
-    Stop(String),
+    Stop { id: String, by_user_action: bool },
 }
 
-struct BlinkEntry {
-    blinking: bool,
-    last_activity: Instant,
-    last_handle: Option<isize>,
-    last_handle_change: Option<Instant>,
-    handle_toggles: u8,
-}
-
-impl BlinkEntry {
-    fn ends_at(&self) -> Instant {
-        self.last_activity + BLINK_END_GRACE
-    }
-}
-
-/// Pure state machine tracking tray icon blinking over time.
 #[derive(Default)]
 struct TrayBlinkTracker {
     entries: HashMap<String, BlinkEntry>,
 }
 
 impl TrayBlinkTracker {
-    fn on_cleared(&mut self, id: String, now: Instant) -> Option<(String, bool)> {
+    fn on_cleared(&mut self, id: String, now: Instant) -> Option<BlinkChange> {
         let entry = self.entries.entry(id.clone()).or_insert(BlinkEntry {
             blinking: false,
+            cleared_blink: false,
             last_activity: now,
             last_handle: None,
             last_handle_change: None,
@@ -53,20 +50,37 @@ impl TrayBlinkTracker {
         });
         entry.last_activity = now;
         entry.last_handle = None;
+        let was_cleared = entry.cleared_blink;
+        entry.cleared_blink = true;
+
         if !entry.blinking {
             entry.blinking = true;
-            Some((id, true))
+            Some(BlinkChange {
+                session_id: id,
+                blinking: true,
+                from_clear: true,
+                by_user_action: false,
+            })
+        } else if !was_cleared {
+            // Upgrade an active handle-swap session if the icon starts clearing its handle.
+            Some(BlinkChange {
+                session_id: id,
+                blinking: true,
+                from_clear: true,
+                by_user_action: false,
+            })
         } else {
             None
         }
     }
 
-    fn on_handle(&mut self, id: String, handle: isize, now: Instant) -> Option<(String, bool)> {
+    fn on_handle(&mut self, id: String, handle: isize, now: Instant) -> Option<BlinkChange> {
         let Some(entry) = self.entries.get_mut(&id) else {
             self.entries.insert(
                 id,
                 BlinkEntry {
                     blinking: false,
+                    cleared_blink: false,
                     last_activity: now,
                     last_handle: Some(handle),
                     last_handle_change: None,
@@ -100,17 +114,27 @@ impl TrayBlinkTracker {
         if entry.handle_toggles >= 2 {
             entry.blinking = true;
             entry.last_activity = now;
-            return Some((id, true));
+            return Some(BlinkChange {
+                session_id: id,
+                blinking: true,
+                from_clear: entry.cleared_blink,
+                by_user_action: false,
+            });
         }
 
         None
     }
 
-    fn on_stop(&mut self, id: &str) -> Option<(String, bool)> {
+    fn on_stop(&mut self, id: &str, by_user_action: bool) -> Option<BlinkChange> {
         self.entries
             .remove(id)
             .filter(|entry| entry.blinking)
-            .map(|_| (id.to_string(), false))
+            .map(|entry| BlinkChange {
+                session_id: id.to_string(),
+                blinking: false,
+                from_clear: entry.cleared_blink,
+                by_user_action,
+            })
     }
 
     fn next_deadline(&self) -> Option<Instant> {
@@ -121,17 +145,37 @@ impl TrayBlinkTracker {
             .min()
     }
 
-    fn on_timeout(&mut self, now: Instant) -> Vec<(String, bool)> {
+    fn on_timeout(&mut self, now: Instant) -> Vec<BlinkChange> {
         let mut stopped = Vec::new();
         self.entries.retain(|id, entry| {
             if entry.blinking && entry.ends_at() <= now {
-                stopped.push((id.clone(), false));
+                stopped.push(BlinkChange {
+                    session_id: id.clone(),
+                    blinking: false,
+                    from_clear: entry.cleared_blink,
+                    by_user_action: false,
+                });
                 false
             } else {
                 true
             }
         });
         stopped
+    }
+}
+
+struct BlinkEntry {
+    blinking: bool,
+    cleared_blink: bool,
+    last_activity: Instant,
+    last_handle: Option<isize>,
+    last_handle_change: Option<Instant>,
+    handle_toggles: u8,
+}
+
+impl BlinkEntry {
+    fn ends_at(&self) -> Instant {
+        self.last_activity + BLINK_END_GRACE
     }
 }
 
@@ -150,23 +194,23 @@ pub(super) fn spawn_blink_tracking(state: Arc<TrayState>) -> crossbeam_channel::
             let now = Instant::now();
             match received {
                 Ok(BlinkMsg::Cleared(id)) => {
-                    if let Some((session_id, blinking)) = tracker.on_cleared(id, now) {
-                        state.set_icon_blinking(&session_id, blinking);
+                    if let Some(change) = tracker.on_cleared(id, now) {
+                        state.on_blink_change(&change);
                     }
                 }
                 Ok(BlinkMsg::Handle(id, handle)) => {
-                    if let Some((session_id, blinking)) = tracker.on_handle(id, handle, now) {
-                        state.set_icon_blinking(&session_id, blinking);
+                    if let Some(change) = tracker.on_handle(id, handle, now) {
+                        state.on_blink_change(&change);
                     }
                 }
-                Ok(BlinkMsg::Stop(id)) => {
-                    if let Some((session_id, blinking)) = tracker.on_stop(&id) {
-                        state.set_icon_blinking(&session_id, blinking);
+                Ok(BlinkMsg::Stop { id, by_user_action }) => {
+                    if let Some(change) = tracker.on_stop(&id, by_user_action) {
+                        state.on_blink_change(&change);
                     }
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    for (session_id, blinking) in tracker.on_timeout(now) {
-                        state.set_icon_blinking(&session_id, blinking);
+                    for change in tracker.on_timeout(now) {
+                        state.on_blink_change(&change);
                     }
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
@@ -185,23 +229,41 @@ mod tests {
         "1234_1".to_string()
     }
 
+    fn started(from_clear: bool) -> Option<BlinkChange> {
+        Some(BlinkChange {
+            session_id: id(),
+            blinking: true,
+            from_clear,
+            by_user_action: false,
+        })
+    }
+
+    fn stopped(from_clear: bool, by_user_action: bool) -> Option<BlinkChange> {
+        Some(BlinkChange {
+            session_id: id(),
+            blinking: false,
+            from_clear,
+            by_user_action,
+        })
+    }
+
     #[test]
     fn cleared_starts_and_times_out() {
         let mut tracker = TrayBlinkTracker::default();
         let t0 = Instant::now();
 
-        assert_eq!(tracker.on_cleared(id(), t0), Some((id(), true)));
+        assert_eq!(tracker.on_cleared(id(), t0), started(true));
         assert_eq!(
             tracker.on_cleared(id(), t0 + Duration::from_millis(500)),
             None
         );
         assert_eq!(
             tracker.on_timeout(t0 + Duration::from_millis(2000)),
-            Vec::<(String, bool)>::new()
+            Vec::<BlinkChange>::new()
         );
         assert_eq!(
             tracker.on_timeout(t0 + Duration::from_millis(500) + BLINK_END_GRACE),
-            vec![(id(), false)]
+            vec![stopped(true, false).unwrap()]
         );
         assert_eq!(tracker.next_deadline(), None);
     }
@@ -214,16 +276,16 @@ mod tests {
         assert_eq!(tracker.on_handle(id(), 100, t0), None);
         assert_eq!(
             tracker.on_cleared(id(), t0 + Duration::from_millis(500)),
-            Some((id(), true))
+            started(true)
         );
         assert_eq!(
             tracker.on_handle(id(), 100, t0 + Duration::from_millis(1000)),
             None
         );
-        // Handle returning after a clear extends the deadline without resetting it.
+        // Handle returning after a clear extends the deadline without losing `from_clear`.
         assert_eq!(
             tracker.on_timeout(t0 + Duration::from_millis(2400)),
-            Vec::<(String, bool)>::new()
+            Vec::<BlinkChange>::new()
         );
         // Repeated identical handle does not keep extending once stable.
         assert_eq!(
@@ -232,7 +294,7 @@ mod tests {
         );
         assert_eq!(
             tracker.on_timeout(t0 + Duration::from_millis(1000) + BLINK_END_GRACE),
-            vec![(id(), false)]
+            vec![stopped(true, false).unwrap()]
         );
     }
 
@@ -248,8 +310,34 @@ mod tests {
         );
         assert_eq!(
             tracker.on_handle(id(), 10, t0 + Duration::from_millis(1000)),
-            Some((id(), true))
+            started(false)
         );
+    }
+
+    #[test]
+    fn handle_blink_upgrades_when_cleared_arrives() {
+        let mut tracker = TrayBlinkTracker::default();
+        let t0 = Instant::now();
+
+        assert_eq!(tracker.on_handle(id(), 10, t0), None);
+        assert_eq!(
+            tracker.on_handle(id(), 20, t0 + Duration::from_millis(200)),
+            None
+        );
+        assert_eq!(
+            tracker.on_handle(id(), 10, t0 + Duration::from_millis(400)),
+            started(false)
+        );
+        // Now the app clears its icon handle: should upgrade and emit `from_clear: true`.
+        assert_eq!(
+            tracker.on_cleared(id(), t0 + Duration::from_millis(600)),
+            started(true)
+        );
+        assert_eq!(
+            tracker.on_cleared(id(), t0 + Duration::from_millis(800)),
+            None
+        );
+        assert_eq!(tracker.on_stop(&id(), true), stopped(true, true));
     }
 
     #[test]
@@ -264,7 +352,7 @@ mod tests {
         );
         assert_eq!(
             tracker.on_timeout(t0 + Duration::from_millis(5000)),
-            Vec::<(String, bool)>::new()
+            Vec::<BlinkChange>::new()
         );
     }
 
@@ -285,13 +373,13 @@ mod tests {
     }
 
     #[test]
-    fn stop_clears_blinking() {
+    fn stop_clears_blinking_and_tracks_user_action() {
         let mut tracker = TrayBlinkTracker::default();
         let t0 = Instant::now();
 
-        assert_eq!(tracker.on_cleared(id(), t0), Some((id(), true)));
-        assert_eq!(tracker.on_stop(&id()), Some((id(), false)));
-        assert_eq!(tracker.on_stop(&id()), None);
+        assert_eq!(tracker.on_cleared(id(), t0), started(true));
+        assert_eq!(tracker.on_stop(&id(), true), stopped(true, true));
+        assert_eq!(tracker.on_stop(&id(), false), None);
         assert_eq!(tracker.next_deadline(), None);
     }
 }

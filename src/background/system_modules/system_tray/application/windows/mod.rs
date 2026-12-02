@@ -1,4 +1,5 @@
 mod blink;
+mod toast_bridge;
 mod tray_hook_loader;
 mod tray_icon;
 mod util;
@@ -35,6 +36,7 @@ pub struct WindowsSystemTray {
     state: Arc<TrayState>,
     /// Injects the hook reporting the icons to the service. Dropping it removes the hook.
     _loader: Option<TrayHookLoader>,
+    toast_bridge_tx: Option<crossbeam_channel::Sender<toast_bridge::BridgeMsg>>,
 }
 
 impl SystemTraySystem for WindowsSystemTray {
@@ -47,8 +49,10 @@ impl SystemTraySystem for WindowsSystemTray {
                 icon_versions: SyncHashMap::new(),
                 on_event: OnceLock::new(),
                 blink_tx: OnceLock::new(),
+                toast_bridge_tx: OnceLock::new(),
             }),
             _loader: None,
+            toast_bridge_tx: None,
         }
     }
 
@@ -58,6 +62,9 @@ impl SystemTraySystem for WindowsSystemTray {
     {
         let _ = self.state.on_event.set(Box::new(on_event));
         self.state.init_version_cache();
+        let bridge_tx = toast_bridge::spawn_toast_bridge(self.state.clone());
+        let _ = self.state.toast_bridge_tx.set(bridge_tx.clone());
+        self.toast_bridge_tx = Some(bridge_tx);
         let _ = self
             .state
             .blink_tx
@@ -128,6 +135,14 @@ impl SystemTraySystem for WindowsSystemTray {
     }
 }
 
+impl Drop for WindowsSystemTray {
+    fn drop(&mut self) {
+        if let Some(tx) = self.toast_bridge_tx.take() {
+            let _ = tx.send(toast_bridge::BridgeMsg::Shutdown);
+        }
+    }
+}
+
 /// Known icons, shared with the hook subscription.
 pub(super) struct TrayState {
     /// Icons by their session id.
@@ -144,12 +159,35 @@ pub(super) struct TrayState {
     icon_versions: SyncHashMap<String, u32>,
     on_event: OnceLock<EventCallback>,
     blink_tx: OnceLock<crossbeam_channel::Sender<blink::BlinkMsg>>,
+    toast_bridge_tx: OnceLock<crossbeam_channel::Sender<toast_bridge::BridgeMsg>>,
 }
 
 impl TrayState {
     fn notify_blink(&self, msg: blink::BlinkMsg) {
         if let Some(tx) = self.blink_tx.get() {
             let _ = tx.send(msg);
+        }
+    }
+
+    fn notify_toast_bridge(&self, msg: toast_bridge::BridgeMsg) {
+        if let Some(tx) = self.toast_bridge_tx.get() {
+            let _ = tx.send(msg);
+        }
+    }
+
+    fn on_blink_change(&self, change: &blink::BlinkChange) {
+        self.set_icon_blinking(&change.session_id, change.blinking);
+        if change.from_clear {
+            if change.blinking {
+                self.notify_toast_bridge(toast_bridge::BridgeMsg::BlinkStarted {
+                    session_id: change.session_id.clone(),
+                });
+            } else {
+                self.notify_toast_bridge(toast_bridge::BridgeMsg::BlinkStopped {
+                    session_id: change.session_id.clone(),
+                    by_user_action: change.by_user_action,
+                });
+            }
         }
     }
 

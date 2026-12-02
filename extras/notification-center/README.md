@@ -1,3 +1,8 @@
+> Updated 2026-12-02: When Windows handles notifications, the top-bar bell count now follows Windows' own unseen count
+> (`WNF_SHEL_NOTIFICATIONS`) so stale database rows that Windows hides never leave a phantom badge, and desktop apps
+> that only blink their tray icon instead of sending Windows toasts (such as WeChat and WeCom) are bridged into native
+> Windows notifications and Action Center cards with click-to-open activation.
+>
 > Updated 2026-12-01: Seelen now also hooks `DwmpTransitionWindowWithRects` (`dwmapi` ordinal `#141`) inside
 > `explorer.exe`'s `twinui.pcshell.dll` alongside `SetWindowPos` in `ShellExperienceHost.exe` so the Action Center
 > slides in smoothly as a fixed `396 × 560` card from the screen edge instead of shrinking from full height; the bell

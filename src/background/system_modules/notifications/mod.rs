@@ -52,6 +52,10 @@ pub fn apply_settings(state: &AppSettings) {
     }
 }
 
+pub fn current_notifications() -> Vec<AppNotification> {
+    NotificationManager::instance().notifications()
+}
+
 impl crate::tauri_handlers::Handlers {
     pub fn get_notifications() -> Vec<AppNotification> {
         get_manager().notifications()

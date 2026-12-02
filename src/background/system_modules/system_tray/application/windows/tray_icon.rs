@@ -82,7 +82,10 @@ impl TrayState {
         });
         for id in &removed {
             self.owners.remove(id);
-            self.notify_blink(BlinkMsg::Stop(id.clone()));
+            self.notify_blink(BlinkMsg::Stop {
+                id: id.clone(),
+                by_user_action: false,
+            });
         }
         if removed.is_empty() {
             return false;
@@ -229,7 +232,10 @@ impl TrayState {
         self.icons.remove(&session_id);
         self.owners.remove(&session_id);
         self.release_unused_images();
-        self.notify_blink(BlinkMsg::Stop(session_id.clone()));
+        self.notify_blink(BlinkMsg::Stop {
+            id: session_id.clone(),
+            by_user_action: false,
+        });
         Some(SystrayEvent::IconRemove(session_id))
     }
 
@@ -444,7 +450,10 @@ impl TrayState {
             action,
             SystrayIconAction::LeftClick | SystrayIconAction::LeftDoubleClick
         ) {
-            self.notify_blink(BlinkMsg::Stop(session_id.to_owned()));
+            self.notify_blink(BlinkMsg::Stop {
+                id: session_id.to_owned(),
+                by_user_action: true,
+            });
         }
 
         // Additional messages are sent for version 4 and above. Explorer sends
