@@ -30,7 +30,7 @@ use crate::{
         types::DateTimeExt,
         undocumented::{
             QUIET_HOURS_PROFILE_ALARMS_ONLY, QUIET_HOURS_PROFILE_PRIORITY_ONLY,
-            QUIET_HOURS_PROFILE_UNRESTRICTED,
+            QUIET_HOURS_PROFILE_UNRESTRICTED, WnfNotificationsWatcher,
         },
     },
 };
@@ -47,6 +47,7 @@ pub struct WindowsNotifications {
     mode_changed_token: Option<i64>,
     /// Stops the polling thread, if any.
     polling: Option<Arc<AtomicBool>>,
+    wnf_watcher: Option<WnfNotificationsWatcher>,
 }
 
 // SAFETY: the WinRT objects are only used to call their methods and remove the event handlers
@@ -62,6 +63,7 @@ impl NotificationsSystem for WindowsNotifications {
             changed_token: None,
             mode_changed_token: None,
             polling: None,
+            wnf_watcher: None,
         }
     }
 
@@ -107,12 +109,13 @@ impl NotificationsSystem for WindowsNotifications {
 
         // `NotificationModeChanged` is only implemented on Windows 11. On Windows 10 the
         // call fails with E_NOINTERFACE, so the mode API is treated as optional.
+        let mode_cb = on_event.clone();
         match manager.NotificationModeChanged(&TypedEventHandler::new(
             move |sender: windows_core::Ref<ToastNotificationManagerForUser>,
                   _args: windows_core::Ref<windows_core::IInspectable>| {
                 if let Some(sender) = sender.as_ref() {
                     let mode = mode_from_toast_mode(sender.NotificationMode()?);
-                    on_event(NotificationsSysEvent::ModeChanged { mode });
+                    mode_cb(NotificationsSysEvent::ModeChanged { mode });
                 }
                 Ok(())
             },
@@ -126,6 +129,15 @@ impl NotificationsSystem for WindowsNotifications {
             }
         }
 
+        match WnfNotificationsWatcher::new(move |_| {
+            on_event(NotificationsSysEvent::ShellBadgeCountChanged);
+        }) {
+            Ok(watcher) => self.wnf_watcher = Some(watcher),
+            Err(error) => {
+                log::warn!("Failed to watch shell notifications count via WNF: {error}");
+            }
+        }
+
         self.manager = Some(manager);
         self.listener = Some(listener);
         Ok(())
@@ -133,6 +145,10 @@ impl NotificationsSystem for WindowsNotifications {
 
     fn notification_ids(&self) -> Result<Vec<u32>> {
         toast_ids(self.listener()?)
+    }
+
+    fn shell_badge_count(&self) -> Option<u32> {
+        WindowsApi::get_shell_notifications_count().ok()
     }
 
     // this function an in general all the notification system can still be improved on usability and performance

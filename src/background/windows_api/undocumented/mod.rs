@@ -2,6 +2,7 @@ use slu_utils::windows::{Com, WindowsString};
 mod audio_policy_config;
 mod process_image_name;
 mod quiet_hours_settings;
+mod wnf_notifications;
 
 pub use audio_policy_config::*;
 pub use quiet_hours_settings::*;
@@ -9,6 +10,7 @@ use windows::Win32::{
     Media::Audio::{eCommunications, eConsole, eMultimedia},
     Security::SE_DEBUG_NAME,
 };
+pub use wnf_notifications::*;
 
 use crate::error::Result;
 

@@ -136,6 +136,7 @@ impl SeelenUI {
         };
 
         native_notification_center::apply_settings(state);
+        crate::system_modules::notifications::apply_settings(state);
 
         // Re-emit user and session so streaming mode redaction takes effect immediately.
         reemit_user();

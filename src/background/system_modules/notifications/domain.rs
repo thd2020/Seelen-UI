@@ -18,6 +18,11 @@ pub trait NotificationsSystem: Sized + Send + Sync {
     /// Ids of the notifications currently in the notification center.
     fn notification_ids(&self) -> Result<Vec<u32>>;
 
+    /// OS-reported badge count for the native notification center, if available.
+    fn shell_badge_count(&self) -> Option<u32> {
+        None
+    }
+
     /// Reads a notification. `None` if it can't be shown (e.g. its app was uninstalled).
     fn notification(&self, id: u32) -> Result<Option<AppNotification>>;
 
@@ -44,10 +49,13 @@ pub enum NotificationsSysEvent {
     Added { id: u32 },
     Removed { id: u32 },
     ModeChanged { mode: NotificationsMode },
+    ShellBadgeCountChanged,
 }
 
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotificationsEvent {
     ListChanged,
     ModeChanged { mode: NotificationsMode },
+    BadgeCountChanged,
 }

@@ -56,6 +56,10 @@ const _notificationsMode = new LazyScope(
   SeelenCommand.GetNotificationsMode,
   SeelenEvent.NotificationsModeChanged,
 );
+const _notificationsBadgeCount = new LazyScope(
+  SeelenCommand.GetNotificationsBadgeCount,
+  SeelenEvent.NotificationsBadgeCountChanged,
+);
 const _mediaSessions = new LazyScope(SeelenCommand.GetMediaSessions, SeelenEvent.MediaSessions);
 const _mediaDevices = new LazyScope(SeelenCommand.GetMediaDevices, SeelenEvent.MediaDevices);
 const _networkOnline = new LazyScope(
@@ -202,13 +206,14 @@ function dateStep(data: Data): void {
 function notificationsStep(data: Data): boolean {
   _notifications.lazyInit();
   _notificationsMode.lazyInit();
+  _notificationsBadgeCount.lazyInit();
 
-  if (_notifications.fetching || _notificationsMode.fetching) {
+  if (_notifications.fetching || _notificationsMode.fetching || _notificationsBadgeCount.fetching) {
     return true;
   }
 
   const notifs = _notifications.data;
-  data.count = notifs?.length || 0;
+  data.count = _notificationsBadgeCount.data ?? (notifs?.length || 0);
   data.dndActive = _notificationsMode.data !== NotificationsMode.All;
   return false;
 }

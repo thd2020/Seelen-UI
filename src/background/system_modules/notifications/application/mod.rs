@@ -1,13 +1,20 @@
 #[cfg(windows)]
 mod windows;
 
-use std::{collections::HashMap, sync::LazyLock};
+use std::{
+    collections::HashMap,
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use seelen_core::system_state::{AppNotification, NotificationsMode, ToastActionActivationType};
 
 use crate::{
     error::{Result, ResultLogExt},
     event_manager,
+    state::{AppSettings, FULL_STATE},
     utils::lock_free::SyncHashMap,
 };
 
@@ -19,6 +26,7 @@ type Platform = windows::WindowsNotifications;
 pub struct NotificationManager {
     platform: Platform,
     notifications: SyncHashMap<u32, AppNotification>,
+    native_badge_enabled: AtomicBool,
 }
 
 event_manager!(NotificationManager, NotificationsEvent);
@@ -34,9 +42,15 @@ impl NotificationManager {
     }
 
     fn create() -> Self {
+        let native_badge_enabled = !FULL_STATE
+            .load()
+            .settings
+            .by_widget
+            .seelen_shows_notifications();
         Self {
             platform: Platform::create(),
             notifications: SyncHashMap::new(),
+            native_badge_enabled: AtomicBool::new(native_badge_enabled),
         }
     }
 
@@ -49,20 +63,40 @@ impl NotificationManager {
     }
 
     fn on_platform_event(event: NotificationsSysEvent) {
-        let manager = Self::instance();
         match event {
             NotificationsSysEvent::Added { id } => {
-                manager.load_notification(id).log_error();
+                Self::instance().load_notification(id).log_error();
                 Self::send(NotificationsEvent::ListChanged);
             }
             NotificationsSysEvent::Removed { id } => {
-                manager.notifications.remove(&id);
+                Self::instance().notifications.remove(&id);
                 Self::send(NotificationsEvent::ListChanged);
             }
             NotificationsSysEvent::ModeChanged { mode } => {
                 Self::send(NotificationsEvent::ModeChanged { mode });
             }
+            NotificationsSysEvent::ShellBadgeCountChanged => {
+                Self::send(NotificationsEvent::BadgeCountChanged);
+            }
         }
+    }
+
+    pub fn apply_settings(&self, state: &AppSettings) {
+        let native_enabled = !state.settings.by_widget.seelen_shows_notifications();
+        if self
+            .native_badge_enabled
+            .swap(native_enabled, Ordering::AcqRel)
+            != native_enabled
+        {
+            Self::send(NotificationsEvent::BadgeCountChanged);
+        }
+    }
+
+    pub fn badge_count(&self) -> Option<u32> {
+        if !self.native_badge_enabled.load(Ordering::Acquire) {
+            return None;
+        }
+        self.platform.shell_badge_count()
     }
 
     fn load_notification(&self, id: u32) -> Result<()> {

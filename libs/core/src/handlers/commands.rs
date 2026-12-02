@@ -637,6 +637,7 @@ slu_commands_declaration! {
 
     // Notifications
     GetNotifications = get_notifications() -> Vec<AppNotification>,
+    GetNotificationsBadgeCount = get_notifications_badge_count() -> Option<u32>,
     NotificationsClose =
         @fallible()
         notifications_close(id: u32),

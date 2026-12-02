@@ -153,6 +153,7 @@ slu_events_declaration! {
     // Notifications
     FocusAssistChanged(bool) as "focus-assist::changed",
     NotificationsModeChanged(NotificationsMode) as "notifications::mode-changed",
+    NotificationsBadgeCountChanged(Option<u32>) as "notifications::badge-count-changed",
     Notifications(Vec<AppNotification>) as "notifications",
 
     // Plugins
