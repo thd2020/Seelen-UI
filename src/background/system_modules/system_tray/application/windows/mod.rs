@@ -7,7 +7,10 @@ mod util;
 use std::{
     collections::HashMap,
     path::PathBuf,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicIsize, Ordering},
+    },
 };
 
 use seelen_core::system_state::{SysTrayIcon, SystrayIconAction, WindowHandle};
@@ -21,8 +24,14 @@ use crate::{
     error::Result,
     platform::hook::{HookManager, WindowEvent},
     system_modules::system_tray::domain::{SystemTrayEvent, SystemTraySystem, TrayIconConfig},
-    utils::lock_free::SyncHashMap,
-    windows_api::WindowsApi,
+    utils::{
+        lock_free::{SyncHashMap, TracedMutex},
+        spawn_named_thread,
+    },
+    windows_api::{
+        WindowsApi,
+        event_window::{WM_TASKBAR_CREATED, subscribe_to_background_window},
+    },
 };
 
 use self::{tray_hook_loader::TrayHookLoader, tray_icon::SavedIconImage};
@@ -35,7 +44,8 @@ type EventCallback = Box<dyn Fn(SystemTrayEvent) + Send + Sync>;
 pub struct WindowsSystemTray {
     state: Arc<TrayState>,
     /// Injects the hook reporting the icons to the service. Dropping it removes the hook.
-    _loader: Option<TrayHookLoader>,
+    loader: Arc<TracedMutex<Option<TrayHookLoader>>>,
+    hooked_tray: Arc<AtomicIsize>,
     toast_bridge_tx: Option<crossbeam_channel::Sender<toast_bridge::BridgeMsg>>,
 }
 
@@ -51,7 +61,8 @@ impl SystemTraySystem for WindowsSystemTray {
                 blink_tx: OnceLock::new(),
                 toast_bridge_tx: OnceLock::new(),
             }),
-            _loader: None,
+            loader: Arc::new(TracedMutex::new(None)),
+            hooked_tray: Arc::new(AtomicIsize::new(0)),
             toast_bridge_tx: None,
         }
     }
@@ -79,8 +90,63 @@ impl SystemTraySystem for WindowsSystemTray {
             }
         });
 
+        // Re-attach the tray hook whenever Explorer restarts with a new `Shell_TrayWnd`.
+        let loader_slot = self.loader.clone();
+        let hooked_tray = self.hooked_tray.clone();
+        let reattach_state = self.state.clone();
+        subscribe_to_background_window(move |msg, _w_param, _l_param| {
+            let taskbar_created = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
+            if taskbar_created == u32::MAX || msg != taskbar_created {
+                return Ok(());
+            }
+
+            let Ok(shell_tray) = WindowsApi::find_window(None, None, None, Some("Shell_TrayWnd"))
+            else {
+                return Ok(());
+            };
+            let tray_addr = shell_tray.0 as isize;
+            if tray_addr == 0 || hooked_tray.load(Ordering::Acquire) == tray_addr {
+                return Ok(());
+            }
+            if hooked_tray.swap(tray_addr, Ordering::AcqRel) == tray_addr {
+                return Ok(());
+            }
+
+            let loader_slot = loader_slot.clone();
+            let hooked_tray = hooked_tray.clone();
+            let state = reattach_state.clone();
+            spawn_named_thread("Tray Hook Reattach", move || {
+                let shell_tray = windows::Win32::Foundation::HWND(tray_addr as _);
+                match TrayHookLoader::install(shell_tray) {
+                    Ok(new_loader) => {
+                        *loader_slot.lock() = Some(new_loader);
+                        log::info!(
+                            "Reattached system tray hook to new Shell_TrayWnd (0x{tray_addr:x})"
+                        );
+                        if state.prune_dead_icons() {
+                            state.notify_changed();
+                        }
+                        TrayHookLoader::refresh();
+                    }
+                    Err(err) => {
+                        log::warn!("Failed to reattach system tray hook to 0x{tray_addr:x}: {err}");
+                        let _ = hooked_tray.compare_exchange(
+                            tray_addr,
+                            0,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                }
+            });
+            Ok(())
+        });
+
         log::trace!("Creating system tray hook loader");
-        self._loader = Some(TrayHookLoader::new()?);
+        let loader = TrayHookLoader::new()?;
+        self.hooked_tray
+            .store(loader.shell_tray_hwnd(), Ordering::Release);
+        *self.loader.lock() = Some(loader);
         Ok(())
     }
 
@@ -137,6 +203,7 @@ impl SystemTraySystem for WindowsSystemTray {
 
 impl Drop for WindowsSystemTray {
     fn drop(&mut self) {
+        *self.loader.lock() = None;
         if let Some(tx) = self.toast_bridge_tx.take() {
             let _ = tx.send(toast_bridge::BridgeMsg::Shutdown);
         }

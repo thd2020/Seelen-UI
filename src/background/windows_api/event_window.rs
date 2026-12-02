@@ -33,6 +33,8 @@ use crate::{
 use super::WindowsApi;
 
 pub static WM_SHELLHOOKMESSAGE: AtomicU32 = AtomicU32::new(u32::MAX);
+/// Registered `TaskbarCreated` message broadcast by Explorer after it initializes a new taskbar.
+pub static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(u32::MAX);
 // pub const HSHELL_FULLSCREEN_ENTER: u32 = 53;
 // pub const HSHELL_FULLSCREEN_EXIT: u32 = 54;
 
@@ -94,6 +96,15 @@ impl BgWindowProc {
                 let msg = WindowsString::from("SHELLHOOK");
                 WM_SHELLHOOKMESSAGE
                     .store(RegisterWindowMessageW(msg.as_pcwstr()), Ordering::Relaxed);
+            }
+
+            {
+                let msg = WindowsString::from("TaskbarCreated");
+                let id = RegisterWindowMessageW(msg.as_pcwstr());
+                if id != 0 {
+                    WM_TASKBAR_CREATED.store(id, Ordering::Relaxed);
+                    ChangeWindowMessageFilterEx(hwnd, id, MSGFLT_ALLOW, None).log_error();
+                }
             }
 
             // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-registersuspendresumenotification

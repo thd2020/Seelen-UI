@@ -82,7 +82,7 @@ impl From<AppBarDataState> for LPARAM {
 }
 
 /// Screen edge an app bar is docked to (`ABE_*`).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppBarEdge {
     Left,
     Top,
