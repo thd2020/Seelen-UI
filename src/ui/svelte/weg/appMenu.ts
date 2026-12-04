@@ -11,8 +11,9 @@ import {
   type WidgetId,
 } from "@seelen-ui/lib/types";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { emit } from "@tauri-apps/api/event";
+import { emitTo } from "@tauri-apps/api/event";
 import type { AppOrFileWegItem } from "./types.ts";
+import { AppContextMenuController } from "./jumpListMenu.ts";
 import { dockStateActions } from "./state/items.svelte.ts";
 import { fullSettings } from "./state/settings.svelte.ts";
 import { iconPackManager } from "libs/ui/svelte/components/Icon/index.ts";
@@ -20,13 +21,25 @@ import { prefersDarkColorScheme } from "libs/ui/svelte/runes/DarkMode.svelte.ts"
 
 const onAppMenuClick = "weg::app_menu_click";
 const UPDATE_CONTEXT_MENU_EVENT = "context-menu::update";
+const CONTEXT_MENU_READY_EVENT = "context-menu::ready";
+
+const appContextMenu = new AppContextMenuController();
 
 let pendingMenuId: string | null = null;
 let pendingAppItem: AppOrFileWegItem | null = null;
 let pendingAppWindows: UserAppWindow[] = [];
-let pendingJumpList: AppJumpList | null = null;
 let pendingTranslator: ((key: string) => string) | null = null;
 let pendingAlign: { alignX?: Alignment; alignY?: Alignment } = {};
+
+Widget.self.webview.listen<{ identifier?: unknown; label?: unknown }>(
+  CONTEXT_MENU_READY_EVENT,
+  ({ payload }) => {
+    const flushed = appContextMenu.onMenuReady(payload?.identifier, payload?.label);
+    if (flushed) {
+      emitTo(flushed.label, UPDATE_CONTEXT_MENU_EVENT, flushed.menu).catch(() => {});
+    }
+  },
+);
 
 Widget.self.webview.listen(onAppMenuClick, async ({ payload }) => {
   const { key, value } = payload as { key: string; value?: unknown };
@@ -35,28 +48,36 @@ Widget.self.webview.listen(onAppMenuClick, async ({ payload }) => {
   if (!item) return;
 
   if (key === "unpin") {
+    appContextMenu.clearEntries();
     if (windows.length) {
       dockStateActions.unpinApp(item.id);
     } else {
       dockStateActions.remove(item.id);
     }
   } else if (key === "pin") {
+    appContextMenu.clearEntries();
     dockStateActions.pinApp(item.id);
   } else if (key === "run") {
+    appContextMenu.clearEntries();
     launchItem(item, false);
   } else if (key === "open_location") {
+    appContextMenu.clearEntries();
     if (item.path) {
       invoke(SeelenCommand.SelectFileOnExplorer, { path: item.path });
     }
   } else if (key === "properties") {
+    appContextMenu.clearEntries();
     if (item.path) {
       invoke(SeelenCommand.ShowFileProperties, { path: item.path });
     }
   } else if (key === "run_as") {
+    appContextMenu.clearEntries();
     launchItem(item, true);
   } else if (key === "copy_hwnd") {
+    appContextMenu.clearEntries();
     navigator.clipboard.writeText(JSON.stringify(windows.map((w) => w.id.split("_")[0])));
   } else if (key === "toggle_window") {
+    appContextMenu.clearEntries();
     const win = value as UserAppWindow | undefined;
     if (win) {
       invoke(SeelenCommand.WegToggleWindowState, {
@@ -65,6 +86,7 @@ Widget.self.webview.listen(onAppMenuClick, async ({ payload }) => {
       });
     }
   } else if (key === "focus_window") {
+    appContextMenu.clearEntries();
     const win = value as UserAppWindow | undefined;
     if (win) {
       invoke(SeelenCommand.WegToggleWindowState, {
@@ -73,6 +95,7 @@ Widget.self.webview.listen(onAppMenuClick, async ({ payload }) => {
       });
     }
   } else if (key === "minimize_all") {
+    appContextMenu.clearEntries();
     for (const w of windows) {
       if (!w.isIconic) {
         invoke(SeelenCommand.WegToggleWindowState, {
@@ -82,10 +105,13 @@ Widget.self.webview.listen(onAppMenuClick, async ({ payload }) => {
       }
     }
   } else if (key === "close") {
+    appContextMenu.clearEntries();
     windows.forEach((w) => invoke(SeelenCommand.WegCloseApp, { id: w.id }));
   } else if (key === "kill") {
+    appContextMenu.clearEntries();
     windows.forEach((w) => invoke(SeelenCommand.WegKillApp, { id: w.id }));
   } else if (key === "edit_app_icon") {
+    appContextMenu.clearEntries();
     const entry = iconPackManager.value.getIconEntry({ path: item.path, umid: item.umid });
     invoke(SeelenCommand.TriggerWidget, {
       payload: {
@@ -94,40 +120,65 @@ Widget.self.webview.listen(onAppMenuClick, async ({ payload }) => {
       },
     });
   } else if (key === "jump_list_launch") {
-    const entry = value as JumpListEntry | undefined;
+    const entry = appContextMenu.resolveLaunchEntry(value);
     if (entry) {
-      invoke(SeelenCommand.LaunchJumpListEntry, { entry });
+      invoke(SeelenCommand.LaunchJumpListEntry, {
+        entry,
+        appPath: item.relaunch?.command || item.path || null,
+        appArgs: item.relaunch?.args ?? null,
+        appUmid: item.umid ?? null,
+      });
     }
   } else if (key === "jump_list_remove") {
-    const entry = value as JumpListEntry | undefined;
-    if (!entry) return;
+    const menuId = pendingMenuId;
+    const entry = appContextMenu.resolveRemovableEntry(value);
+    if (!entry || !menuId) return;
     const removed = await invoke(SeelenCommand.RemoveJumpListEntry, { entry }).catch(() => false);
-    if (removed && pendingAppItem === item && pendingTranslator && pendingMenuId) {
+    if (removed && pendingMenuId === menuId && pendingAppItem === item && pendingTranslator) {
       const refreshed = await invoke(SeelenCommand.GetAppJumpList, {
         path: item.relaunch?.command || item.path || null,
         umid: item.umid,
       }).catch(() => null);
-      pendingJumpList = refreshed;
-      const updated = buildUserApplicationContextMenu(
+      if (pendingMenuId !== menuId || pendingAppItem !== item || !pendingTranslator) return;
+      const { menu: updated, entries } = buildUserApplicationContextMenu(
         pendingTranslator,
         item,
         pendingAppWindows,
-        pendingJumpList,
+        refreshed,
         pendingAlign.alignX,
         pendingAlign.alignY,
-        pendingMenuId,
+        menuId,
       );
-      await emit(UPDATE_CONTEXT_MENU_EVENT, updated);
+      if (!appContextMenu.setEntries(menuId, entries)) return;
+      const dispatch = appContextMenu.queueOrSendUpdate(menuId, updated);
+      if (dispatch) {
+        await emitTo(dispatch.label, UPDATE_CONTEXT_MENU_EVENT, dispatch.menu).catch(() => {});
+      }
     }
   }
 });
+
+export function beginAppContextMenuRequest(): number {
+  pendingMenuId = null;
+  return appContextMenu.beginRequest();
+}
+
+export function isCurrentAppContextMenuRequest(seq: number): boolean {
+  return appContextMenu.isCurrentRequest(seq);
+}
+
+export function cancelAppContextMenuRequest(seq: number): void {
+  if (appContextMenu.isCurrentRequest(seq)) {
+    pendingMenuId = null;
+  }
+  appContextMenu.cancelRequest(seq);
+}
 
 export function updateAppContextMenuJumpList(menuId: string, jumpList: AppJumpList): void {
   if (pendingMenuId !== menuId || !pendingAppItem || !pendingTranslator) {
     return;
   }
-  pendingJumpList = jumpList;
-  const updated = buildUserApplicationContextMenu(
+  const { menu: updated, entries } = buildUserApplicationContextMenu(
     pendingTranslator,
     pendingAppItem,
     pendingAppWindows,
@@ -136,7 +187,13 @@ export function updateAppContextMenuJumpList(menuId: string, jumpList: AppJumpLi
     pendingAlign.alignY,
     menuId,
   );
-  emit(UPDATE_CONTEXT_MENU_EVENT, updated);
+  if (!appContextMenu.setEntries(menuId, entries)) {
+    return;
+  }
+  const dispatch = appContextMenu.queueOrSendUpdate(menuId, updated);
+  if (dispatch) {
+    emitTo(dispatch.label, UPDATE_CONTEXT_MENU_EVENT, dispatch.menu).catch(() => {});
+  }
 }
 
 export function getUserApplicationContextMenu(
@@ -151,11 +208,20 @@ export function getUserApplicationContextMenu(
   pendingMenuId = menuId;
   pendingAppItem = item;
   pendingAppWindows = windows;
-  pendingJumpList = jumpList;
   pendingTranslator = t;
   pendingAlign = { alignX, alignY };
 
-  return buildUserApplicationContextMenu(t, item, windows, jumpList, alignX, alignY, menuId);
+  const { menu, entries } = buildUserApplicationContextMenu(
+    t,
+    item,
+    windows,
+    jumpList,
+    alignX,
+    alignY,
+    menuId,
+  );
+  appContextMenu.openMenu(menuId, entries);
+  return menu;
 }
 
 function buildUserApplicationContextMenu(
@@ -166,8 +232,9 @@ function buildUserApplicationContextMenu(
   alignX: Alignment | undefined,
   alignY: Alignment | undefined,
   identifier: string,
-): ContextMenu {
+): { menu: ContextMenu; entries: Map<string, JumpListEntry> } {
   const items: ContextMenuItem[] = [];
+  const entries = new Map<string, JumpListEntry>();
 
   if (jumpList?.categories.length) {
     for (const category of jumpList.categories) {
@@ -179,10 +246,12 @@ function buildUserApplicationContextMenu(
 
       const defaultIcon = categoryFallbackIcon(category.kind);
       for (const entry of category.items) {
+        const entryToken = crypto.randomUUID();
+        entries.set(entryToken, entry);
         items.push({
           type: "Item",
           key: "jump_list_launch",
-          value: entry,
+          value: entryToken,
           icon: entry.iconPath ? convertFileSrc(entry.iconPath) : defaultIcon,
           label: entry.title,
           tooltip: entry.description || entry.targetPath || entry.title,
@@ -190,7 +259,7 @@ function buildUserApplicationContextMenu(
           secondaryAction: entry.removable
             ? {
               key: "jump_list_remove",
-              value: entry,
+              value: entryToken,
               icon: "IoClose",
               tooltip: t("app_menu.remove_from_list"),
               callbackEvent: onAppMenuClick,
@@ -199,7 +268,9 @@ function buildUserApplicationContextMenu(
         });
       }
     }
-    items.push({ type: "Separator" });
+    if (items.length) {
+      items.push({ type: "Separator" });
+    }
   }
 
   if (windows.length === 1) {
@@ -356,7 +427,7 @@ function buildUserApplicationContextMenu(
     }
   }
 
-  return { identifier, items, alignX, alignY };
+  return { menu: { identifier, items, alignX, alignY }, entries };
 }
 
 function categoryLabel(t: (key: string) => string, category: JumpListCategory): string {

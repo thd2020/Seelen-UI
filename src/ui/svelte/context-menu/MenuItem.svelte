@@ -2,7 +2,7 @@
   import type { ContextMenuCallbackPayload, ContextMenuItem } from "@seelen-ui/lib/types";
   import { Icon } from "libs/ui/svelte/components/Icon";
   import { emitTo } from "@tauri-apps/api/event";
-  import { closeContextMenuChain, state as gState } from "./state.svelte";
+  import { closeContextMenuChain, isAssetIcon, state as gState } from "./state.svelte";
 
   interface MenuItemProps {
     item: Extract<ContextMenuItem, { type: "Item" }>;
@@ -18,8 +18,7 @@
   });
 
   function handleClick() {
-    let target = gState.forwardTo || gState.owner;
-
+    const target = gState.forwardTo || gState.owner;
     if (!target) {
       console.warn("Context menu has no target to emit to");
       return;
@@ -29,29 +28,22 @@
       return;
     }
 
-    if (item.checked !== null) {
+    const hasCheckbox = typeof item.checked === "boolean";
+    if (hasCheckbox) {
       // Toggle optimistic state
       internalChecked = !internalChecked;
     }
 
     emitTo<ContextMenuCallbackPayload>(target, item.callbackEvent, {
       key: item.key,
-      value: item.value,
-      checked: item.checked !== null ? internalChecked : null,
-      meta: gState.data?.meta,
+      value: item.value ?? null,
+      checked: hasCheckbox ? internalChecked : null,
+      meta: gState.data?.meta ?? null,
     });
 
-    if (item.checked === null) {
+    if (!hasCheckbox) {
       closeContextMenuChain();
     }
-  }
-  function isAssetIcon(icon?: string | null): boolean {
-    return (
-      !!icon &&
-      (icon.startsWith("http://asset.localhost") ||
-        icon.startsWith("https://asset.localhost") ||
-        icon.startsWith("data:"))
-    );
   }
 
   function handleSecondaryClick(e: MouseEvent) {
@@ -64,56 +56,23 @@
 
     emitTo<ContextMenuCallbackPayload>(target, action.callbackEvent, {
       key: action.key,
-      value: action.value,
+      value: action.value ?? null,
       checked: null,
-      meta: gState.data?.meta,
+      meta: gState.data?.meta ?? null,
     });
   }
 </script>
 
-{#if item.secondaryAction}
-  {@const secondary = item.secondaryAction}
-  <div class="menu-item-row" data-disabled={item.disabled || undefined}>
-    <button
-      class="menu-item"
-      class:danger={item.danger}
-      disabled={item.disabled}
-      title={item.tooltip ?? undefined}
-      data-skin="transparent"
-      onclick={handleClick}
-    >
-      {#if item.checked !== null}
-        <input type="checkbox" data-skin="default" checked={internalChecked} />
-      {/if}
-      {#if isAssetIcon(item.icon)}
-        <img class="menu-item-img-icon" src={item.icon} alt="" />
-      {:else}
-        <Icon iconName={item.icon as any} />
-      {/if}
-      <span class="menu-item-label">{item.label}</span>
-    </button>
-    <button
-      type="button"
-      class="menu-item-secondary"
-      data-skin="transparent"
-      title={secondary.tooltip ?? undefined}
-      aria-label={secondary.tooltip ?? secondary.key}
-      disabled={item.disabled}
-      onclick={handleSecondaryClick}
-    >
-      <Icon iconName={secondary.icon as any} />
-    </button>
-  </div>
-{:else}
+{#snippet menuButton()}
   <button
     class="menu-item"
-    class:danger={item.danger}
-    disabled={item.disabled}
+    class:danger={Boolean(item.danger)}
+    disabled={Boolean(item.disabled)}
     title={item.tooltip ?? undefined}
     data-skin="transparent"
     onclick={handleClick}
   >
-    {#if item.checked !== null}
+    {#if typeof item.checked === "boolean"}
       <input type="checkbox" data-skin="default" checked={internalChecked} />
     {/if}
     {#if isAssetIcon(item.icon)}
@@ -123,4 +82,24 @@
     {/if}
     <span class="menu-item-label">{item.label}</span>
   </button>
+{/snippet}
+
+{#if item.secondaryAction}
+  {@const secondary = item.secondaryAction}
+  <div class="menu-item-row" data-disabled={item.disabled || undefined}>
+    {@render menuButton()}
+    <button
+      type="button"
+      class="menu-item-secondary"
+      data-skin="transparent"
+      title={secondary.tooltip ?? undefined}
+      aria-label={secondary.tooltip ?? secondary.key}
+      disabled={Boolean(item.disabled)}
+      onclick={handleSecondaryClick}
+    >
+      <Icon iconName={secondary.icon as any} />
+    </button>
+  </div>
+{:else}
+  {@render menuButton()}
 {/if}

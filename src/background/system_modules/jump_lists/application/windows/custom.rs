@@ -10,7 +10,7 @@ use windows::{
     Win32::{
         Foundation::PROPERTYKEY,
         Storage::EnhancedStorage::PKEY_AppUserModel_IsDestListSeparator,
-        System::Com::{IPersistStream, IStream, STGM_READ},
+        System::Com::{IPersistStream, IStream},
         UI::Shell::{IShellLinkW, PropertiesSystem::IPropertyStore, SHCreateMemStream, ShellLink},
     },
     core::{GUID, Interface},
@@ -32,8 +32,7 @@ pub struct CustomJumpList {
 
 pub fn read_custom_destinations(app_id: &str, path: &Path) -> Result<CustomJumpList> {
     let bytes = std::fs::read(path)?;
-    let (version, category_count) = parse_custom_header(&bytes)?;
-    let _ = version;
+    let (_, category_count) = parse_custom_header(&bytes)?;
 
     Com::run_with_context(|| {
         let stream = unsafe { SHCreateMemStream(Some(&bytes[CUSTOM_HEADER_LEN..])) }
@@ -48,7 +47,7 @@ pub fn read_custom_destinations(app_id: &str, path: &Path) -> Result<CustomJumpL
                 // Custom named category: u16 char count + UTF-16LE title + u32 item count + ShellLinks
                 0 => {
                     let title_chars = read_u16(&stream)? as usize;
-                    let mut utf16 = Vec::with_capacity(title_chars);
+                    let mut utf16 = Vec::with_capacity(title_chars.min(4096));
                     for _ in 0..title_chars {
                         utf16.push(read_u16(&stream)?);
                     }
@@ -238,7 +237,6 @@ fn read_exact_bytes(stream: &IStream, buf: &mut [u8]) -> Result<()> {
     if read as usize != buf.len() {
         return Err("Unexpected EOF reading customDestinations-ms stream".into());
     }
-    let _ = STGM_READ;
     Ok(())
 }
 

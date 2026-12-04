@@ -6,7 +6,14 @@
   import type { AppOrFileWegItem } from "../../types.ts";
   import { settingsState } from "../../state/settings.svelte.ts";
   import { focused, windowsState } from "../../state/windows.svelte.ts";
-  import { getUserApplicationContextMenu, launchItem, updateAppContextMenuJumpList } from "../../appMenu.ts";
+  import {
+    beginAppContextMenuRequest,
+    cancelAppContextMenuRequest,
+    getUserApplicationContextMenu,
+    isCurrentAppContextMenuRequest,
+    launchItem,
+    updateAppContextMenuJumpList,
+  } from "../../appMenu.ts";
   import {
     dismissPreviewWidget,
     hoverPreviewDelay,
@@ -86,7 +93,12 @@
     cancelHover();
     if (itemEl) onHoverPreviewItemLeave(itemEl);
   }
-  onDestroy(cancelHover);
+  onDestroy(() => {
+    cancelHover();
+    if (lastContextMenuSeq !== null) {
+      cancelAppContextMenuRequest(lastContextMenuSeq);
+    }
+  });
 
   const RAPID_CYCLE_MS = 600;
   let lastCycled: { id: string; at: number } | null = null;
@@ -151,12 +163,13 @@
   }
 
   const FAST_JUMP_LIST_MS = 120;
-  let contextMenuSeq = 0;
+  let lastContextMenuSeq: number | null = null;
 
   async function onContextMenu(e: MouseEvent) {
     e.stopPropagation();
     dismissPreviewWidget();
-    const seq = ++contextMenuSeq;
+    const seq = beginAppContextMenuRequest();
+    lastContextMenuSeq = seq;
     const alignX = settingsState.popupAlignX;
     const alignY = settingsState.popupAlignY;
     const targetPath = item.relaunch?.command || item.path || null;
@@ -171,7 +184,7 @@
       new Promise<{ timedOut: true }>((resolve) => setTimeout(() => resolve({ timedOut: true }), FAST_JUMP_LIST_MS)),
     ]);
 
-    if (seq !== contextMenuSeq) return;
+    if (!isCurrentAppContextMenuRequest(seq)) return;
 
     const menu = getUserApplicationContextMenu(
       $t,
@@ -184,11 +197,11 @@
     invoke(SeelenCommand.TriggerContextMenu, {
       menu,
       forwardTo: null,
-    });
+    }).catch(console.error);
 
     if (quick.timedOut) {
       jumpListPromise.then((jumpList) => {
-        if (seq === contextMenuSeq && jumpList?.categories.length) {
+        if (isCurrentAppContextMenuRequest(seq) && jumpList?.categories.length) {
           updateAppContextMenuJumpList(menu.identifier, jumpList);
         }
       });

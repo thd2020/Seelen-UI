@@ -4,6 +4,7 @@ mod custom;
 
 use std::{
     collections::HashSet,
+    ffi::OsStr,
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
 };
@@ -22,10 +23,12 @@ use windows::{
         System::Com::{CoTaskMemFree, IStream, STATFLAG_NONAME, STATSTG},
         UI::{
             Shell::{
-                Common::ITEMIDLIST, ExtractIconExW, FOLDERID_RoamingAppData, IShellLinkW,
-                PropertiesSystem::IPropertyStore, SEE_MASK_IDLIST, SHELLEXECUTEINFOW, SHFILEINFOW,
-                SHGFI_ICON, SHGFI_LARGEICON, SHGetFileInfoW, SHGetNameFromIDList,
-                SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY, SLGP_RAWPATH, ShellExecuteExW,
+                ApplicationActivationManager, Common::ITEMIDLIST, ExtractIconExW,
+                FOLDERID_RoamingAppData, IApplicationActivationManager, IShellItemArray,
+                IShellLinkW, PropertiesSystem::IPropertyStore, SEE_MASK_IDLIST,
+                SHCreateShellItemArrayFromShellItem, SHELLEXECUTEINFOW, SHFILEINFOW, SHGFI_ICON,
+                SHGFI_LARGEICON, SHGetFileInfoW, SHGetNameFromIDList, SIGDN_DESKTOPABSOLUTEPARSING,
+                SIGDN_NORMALDISPLAY, SLGP_RAWPATH, ShellExecuteExW,
             },
             WindowsAndMessaging::{HICON, SW_SHOWNORMAL},
         },
@@ -51,6 +54,9 @@ use self::{
     },
     custom::{load_custom_shell_link, read_custom_destinations},
 };
+
+const MAX_DEST_STREAM_BYTES: usize = 16 * 1024 * 1024;
+const ICON_CACHE_DIR: &str = "jump-list-icons";
 
 pub struct WindowsJumpLists;
 
@@ -80,7 +86,11 @@ impl JumpListsSystem for WindowsJumpLists {
             } else {
                 None
             };
-            let automatic = read_automatic_destinations(&app_id, &auto_path).ok();
+            let known_kind = custom
+                .as_ref()
+                .and_then(|c| c.known_categories.first().copied())
+                .unwrap_or(JumpListCategoryKind::Recent);
+            let automatic = read_automatic_destinations(&app_id, &auto_path, known_kind).ok();
 
             let categories = merge_categories(custom, automatic);
             if !categories.is_empty() {
@@ -94,34 +104,44 @@ impl JumpListsSystem for WindowsJumpLists {
         Ok(AppJumpList::default())
     }
 
-    fn launch_entry(&self, entry: &JumpListEntry) -> Result<()> {
-        if let Some(target) = entry
-            .target_path
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-        {
-            let has_args = entry
-                .arguments
-                .as_deref()
-                .is_some_and(|a| !a.trim().is_empty());
-            let working_dir = entry
-                .working_dir
-                .as_deref()
-                .filter(|w| !w.trim().is_empty())
-                .map(Path::new);
-            let is_executable = Path::new(target).extension().is_some_and(|ext| {
-                matches!(
-                    ext.to_string_lossy().to_lowercase().as_str(),
-                    "exe" | "bat" | "cmd" | "lnk" | "msc" | "com"
-                )
-            });
-            if has_args || is_executable || working_dir.is_some() {
-                return shell::execute(target, entry.arguments.as_deref(), working_dir, false);
+    fn launch_entry(
+        &self,
+        entry: &JumpListEntry,
+        app_path: Option<&Path>,
+        app_args: Option<&str>,
+        app_umid: Option<&str>,
+    ) -> Result<()> {
+        let originating_app = resolve_originating_app(app_path, app_args, entry);
+        match plan_entry_launch(entry, originating_app.as_ref(), app_umid) {
+            LaunchPlan::IdList => launch_entry_id_list(entry),
+            LaunchPlan::IdListOrOpen { target } => {
+                launch_entry_id_list(entry).or_else(|_| shell::open(&target))
             }
-            return shell::open(target);
+            LaunchPlan::DirectExecute {
+                program,
+                args,
+                working_dir,
+            } => shell::execute(
+                &program,
+                args.as_deref(),
+                working_dir.as_deref().map(Path::new),
+                false,
+            ),
+            LaunchPlan::OriginatingExe {
+                program,
+                args,
+                working_dir,
+            } => shell::execute(
+                &program,
+                Some(&args),
+                working_dir.as_deref().map(Path::new),
+                false,
+            ),
+            LaunchPlan::OriginatingAppUmid { umid, target } => {
+                activate_file_for_app(&umid, &target).or_else(|_| shell::open(&target))
+            }
+            LaunchPlan::ShellOpen { target } => shell::open(&target),
         }
-
-        launch_entry_id_list(entry)
     }
 
     fn remove_entry(&self, entry: &JumpListEntry) -> Result<bool> {
@@ -152,12 +172,43 @@ pub(super) struct ExtractedLink {
     pub icon_path: Option<PathBuf>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchPlan {
+    IdList,
+    IdListOrOpen {
+        target: String,
+    },
+    DirectExecute {
+        program: String,
+        args: Option<String>,
+        working_dir: Option<String>,
+    },
+    OriginatingExe {
+        program: String,
+        args: String,
+        working_dir: Option<String>,
+    },
+    OriginatingAppUmid {
+        umid: String,
+        target: String,
+    },
+    ShellOpen {
+        target: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct OriginatingApp {
+    exe: PathBuf,
+    args: Option<String>,
+}
+
 pub(super) fn read_stream_bytes(stream: &IStream) -> Result<Vec<u8>> {
     let mut stat = STATSTG::default();
     unsafe { stream.Stat(&mut stat, STATFLAG_NONAME)? };
     let size = usize::try_from(stat.cbSize)
         .unwrap_or(0)
-        .min(16 * 1024 * 1024);
+        .min(MAX_DEST_STREAM_BYTES);
     let mut buf = vec![0u8; size];
     let mut offset = 0usize;
     while offset < size {
@@ -182,7 +233,8 @@ pub(super) fn extract_shell_link_entry(
     fallback_path: Option<&str>,
 ) -> Option<ExtractedLink> {
     let raw_target = shell_link_path(link);
-    let pidl_target = if raw_target.is_none() {
+    let has_raw_target = raw_target.is_some();
+    let pidl_target = if !has_raw_target {
         shell_link_idlist_name(link, SIGDN_DESKTOPABSOLUTEPARSING)
     } else {
         None
@@ -191,13 +243,12 @@ pub(super) fn extract_shell_link_entry(
         .or(pidl_target)
         .or_else(|| fallback_path.map(str::to_owned));
 
-    let pidl_title = if target_path.is_none() {
-        shell_link_idlist_name(link, SIGDN_NORMALDISPLAY)
-    } else {
-        None
-    };
     let title = read_link_title(link)
-        .or(pidl_title)
+        .or_else(|| {
+            (!has_raw_target || target_path.as_deref().is_some_and(is_shell_namespace_path))
+                .then(|| shell_link_idlist_name(link, SIGDN_NORMALDISPLAY))
+                .flatten()
+        })
         .or_else(|| target_path.as_deref().and_then(derive_title_from_path))?;
 
     let description = shell_link_description(link);
@@ -263,6 +314,215 @@ fn launch_entry_id_list(entry: &JumpListEntry) -> Result<()> {
     })
 }
 
+fn activate_file_for_app(umid: &str, target: &str) -> Result<()> {
+    Com::run_with_context(|| {
+        let shell_item = WindowsApi::get_shell_item(Path::new(target))?;
+        let item_array: IShellItemArray =
+            unsafe { SHCreateShellItemArrayFromShellItem(&shell_item)? };
+        let activator: IApplicationActivationManager =
+            Com::create_instance(&ApplicationActivationManager)?;
+        let aumid = WindowsString::from_str(umid);
+        let verb = WindowsString::from_str("open");
+        unsafe {
+            activator.ActivateForFile(aumid.as_pcwstr(), &item_array, verb.as_pcwstr())?;
+        }
+        Ok(())
+    })
+}
+
+fn resolve_originating_app(
+    app_path: Option<&Path>,
+    app_args: Option<&str>,
+    entry: &JumpListEntry,
+) -> Option<OriginatingApp> {
+    let explicit_args = non_empty_trimmed(app_args);
+
+    if let Some(path) = app_path {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"))
+        {
+            if let Ok((target, lnk_args, _)) = WindowsApi::resolve_lnk_target(path)
+                && let Some(app) =
+                    originating_app_from_lnk_parts(target, &lnk_args, explicit_args.as_deref())
+                && app.exe.is_file()
+            {
+                return Some(app);
+            }
+        } else if is_launchable_win32_exe(path) && path.is_file() {
+            return Some(OriginatingApp {
+                exe: path.to_path_buf(),
+                args: explicit_args,
+            });
+        }
+    }
+
+    let source_path = Path::new(entry_source_app_id(entry));
+    if is_launchable_win32_exe(source_path) && source_path.is_file() {
+        return Some(OriginatingApp {
+            exe: source_path.to_path_buf(),
+            args: explicit_args,
+        });
+    }
+
+    None
+}
+
+fn originating_app_from_lnk_parts(
+    target: PathBuf,
+    lnk_args: &OsStr,
+    explicit_args: Option<&str>,
+) -> Option<OriginatingApp> {
+    if !is_launchable_win32_exe(&target) {
+        return None;
+    }
+    let lnk_args_str = lnk_args.to_string_lossy();
+    let args = non_empty_trimmed(explicit_args).or_else(|| non_empty_trimmed(Some(&lnk_args_str)));
+    Some(OriginatingApp { exe: target, args })
+}
+
+fn non_empty_trimmed(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn plan_entry_launch(
+    entry: &JumpListEntry,
+    originating_app: Option<&OriginatingApp>,
+    app_umid: Option<&str>,
+) -> LaunchPlan {
+    let Some(target) = entry
+        .target_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return LaunchPlan::IdList;
+    };
+
+    let has_args = entry
+        .arguments
+        .as_deref()
+        .is_some_and(|a| !a.trim().is_empty());
+    let working_dir = entry
+        .working_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .map(str::to_owned);
+
+    if is_shell_namespace_path(target) && !has_args && working_dir.is_none() {
+        return LaunchPlan::IdListOrOpen {
+            target: target.to_owned(),
+        };
+    }
+
+    if has_args || is_executable_target(target) {
+        return LaunchPlan::DirectExecute {
+            program: target.to_owned(),
+            args: entry.arguments.clone(),
+            working_dir,
+        };
+    }
+
+    if let Some(app) = originating_app.filter(|app| is_launchable_win32_exe(&app.exe)) {
+        return LaunchPlan::OriginatingExe {
+            program: app.exe.to_string_lossy().into_owned(),
+            args: build_originating_exe_args(app.args.as_deref(), target),
+            working_dir,
+        };
+    }
+
+    let effective_umid = app_umid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let source_id = entry_source_app_id(entry);
+            source_id.contains('!').then_some(source_id)
+        });
+    if let Some(umid) = effective_umid {
+        return LaunchPlan::OriginatingAppUmid {
+            umid: umid.to_owned(),
+            target: target.to_owned(),
+        };
+    }
+
+    LaunchPlan::ShellOpen {
+        target: target.to_owned(),
+    }
+}
+
+fn build_originating_exe_args(app_args: Option<&str>, target: &str) -> String {
+    let quoted_target = quote_windows_arg(target);
+    match non_empty_trimmed(app_args) {
+        Some(prefix) => format!("{prefix} {quoted_target}"),
+        None => quoted_target,
+    }
+}
+
+fn entry_source_app_id(entry: &JumpListEntry) -> &str {
+    match &entry.source {
+        JumpListEntrySource::Automatic { app_id, .. }
+        | JumpListEntrySource::Custom { app_id, .. } => app_id.as_str(),
+    }
+}
+
+fn is_executable_target(target: &str) -> bool {
+    Path::new(target).extension().is_some_and(|ext| {
+        matches!(
+            ext.to_string_lossy().to_lowercase().as_str(),
+            "exe" | "bat" | "cmd" | "lnk" | "msc" | "com"
+        )
+    })
+}
+
+fn is_launchable_win32_exe(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        && !is_windows_apps_path(path)
+}
+
+fn is_windows_apps_path(path: &Path) -> bool {
+    path.components().any(|component| {
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(|segment| segment.eq_ignore_ascii_case("WindowsApps"))
+    })
+}
+
+fn quote_windows_arg(arg: &str) -> String {
+    let mut quoted = String::with_capacity(arg.len() + 2);
+    quoted.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    quoted.push('\\');
+                }
+                quoted.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    quoted.push('\\');
+                }
+                quoted.push(ch);
+                backslashes = 0;
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        quoted.push('\\');
+    }
+    quoted.push('"');
+    quoted
+}
+
 fn custom_file_path(recent_dir: &Path, hash: &str) -> PathBuf {
     recent_dir
         .join("CustomDestinations")
@@ -276,9 +536,9 @@ fn merge_categories(
     let mut out: Vec<JumpListCategory> = Vec::new();
     let mut seen: HashSet<(String, String, String)> = HashSet::new();
 
-    let (custom_cats, known_prefs) = match custom {
-        Some(c) => (c.categories, c.known_categories),
-        None => (Vec::new(), Vec::new()),
+    let custom_cats = match custom {
+        Some(c) => c.categories,
+        None => Vec::new(),
     };
 
     let (auto_pinned, auto_recent) = match automatic {
@@ -305,10 +565,7 @@ fn merge_categories(
         push_dedup_category(&mut out, cat, &mut seen);
     }
 
-    if let Some(mut recent) = auto_recent {
-        if let Some(&pref) = known_prefs.first() {
-            recent.kind = pref;
-        }
+    if let Some(recent) = auto_recent {
         push_dedup_category(&mut out, recent, &mut seen);
     }
 
@@ -438,6 +695,10 @@ fn shell_link_icon_location(link: &IShellLinkW) -> Option<(PathBuf, i32)> {
     (!trimmed.is_empty()).then(|| (PathBuf::from(trimmed), index))
 }
 
+fn is_shell_namespace_path(target: &str) -> bool {
+    target.trim().starts_with("::")
+}
+
 fn derive_title_from_path(raw: &str) -> Option<String> {
     let path = Path::new(raw);
     path.file_name()
@@ -465,7 +726,7 @@ fn extract_entry_icon(
     let mut hasher = DefaultHasher::new();
     cache_key.hash(&mut hasher);
     cache_index.hash(&mut hasher);
-    let cache_dir = SEELEN_COMMON.app_temp_dir().join("jump-list-icons");
+    let cache_dir = SEELEN_COMMON.app_temp_dir().join(ICON_CACHE_DIR);
     let cache_file = cache_dir.join(format!("{:016x}.png", hasher.finish()));
     if cache_file.is_file() {
         return Some(cache_file);
@@ -520,4 +781,232 @@ fn file_shell_hicon(target: &str) -> Option<Owned<HICON>> {
         return None;
     }
     Some(unsafe { Owned::new(info.hIcon) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_entry(id: &str, title: &str, target: &str) -> JumpListEntry {
+        JumpListEntry {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            description: None,
+            target_path: Some(target.to_owned()),
+            arguments: None,
+            working_dir: None,
+            icon_path: None,
+            removable: false,
+            source: JumpListEntrySource::Custom {
+                app_id: "test".to_owned(),
+                category_index: 0,
+                item_index: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn merge_orders_categories_and_deduplicates_entries() {
+        let custom = custom::CustomJumpList {
+            categories: vec![
+                JumpListCategory {
+                    kind: JumpListCategoryKind::Tasks,
+                    title: None,
+                    items: vec![make_entry("t1", "New Window", "app.exe")],
+                },
+                JumpListCategory {
+                    kind: JumpListCategoryKind::Custom,
+                    title: Some("Workspaces".to_owned()),
+                    items: vec![
+                        make_entry("c1", "Spec", r"C:\Work\Spec.docx"),
+                        make_entry("c2", "Plan", r"C:\Work\Plan.docx"),
+                    ],
+                },
+            ],
+            known_categories: vec![JumpListCategoryKind::Frequent],
+        };
+
+        let automatic = automatic::AutomaticJumpList {
+            pinned: Some(JumpListCategory {
+                kind: JumpListCategoryKind::Pinned,
+                title: None,
+                items: vec![make_entry("p1", "Spec", r"c:\work\spec.docx")],
+            }),
+            recent: Some(JumpListCategory {
+                kind: JumpListCategoryKind::Frequent,
+                title: None,
+                items: vec![
+                    make_entry("r1", "Plan", r"C:\Work\Plan.docx"),
+                    make_entry("r2", "Notes", r"C:\Work\Notes.txt"),
+                ],
+            }),
+        };
+
+        let merged = merge_categories(Some(custom), Some(automatic));
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0].kind, JumpListCategoryKind::Pinned);
+        assert_eq!(merged[0].items.len(), 1);
+        assert_eq!(merged[1].kind, JumpListCategoryKind::Custom);
+        assert_eq!(merged[1].items.len(), 1);
+        assert_eq!(merged[1].items[0].title, "Plan");
+        assert_eq!(merged[2].kind, JumpListCategoryKind::Frequent);
+        assert_eq!(merged[2].items.len(), 1);
+        assert_eq!(merged[2].items[0].title, "Notes");
+        assert_eq!(merged[3].kind, JumpListCategoryKind::Tasks);
+    }
+
+    #[test]
+    fn detects_shell_namespace_paths() {
+        assert!(is_shell_namespace_path(
+            "::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}"
+        ));
+        assert!(is_shell_namespace_path(
+            "  ::{20D04FE0-3AEA-1069-A2D8-08002B30309D}  "
+        ));
+        assert!(!is_shell_namespace_path(r"C:\Users\me\Desktop"));
+        assert!(!is_shell_namespace_path(
+            r"shell:AppsFolder\Microsoft.Windows.Explorer"
+        ));
+        assert!(!is_shell_namespace_path("https://example.com"));
+        assert!(!is_shell_namespace_path(""));
+    }
+
+    #[test]
+    fn derives_titles_from_paths() {
+        assert_eq!(
+            derive_title_from_path(r"C:\Work\Spec.docx"),
+            Some("Spec.docx".to_owned())
+        );
+        assert_eq!(derive_title_from_path(r"C:\"), Some(r"C:\".to_owned()));
+        assert_eq!(derive_title_from_path("   "), None);
+    }
+
+    #[test]
+    fn plans_document_launch_with_originating_app_and_keeps_direct_tasks() {
+        let mut doc = make_entry("d1", "notes.txt", r"C:\My Work\notes.txt");
+        doc.working_dir = Some(r"C:\My Work".to_owned());
+        let editor = OriginatingApp {
+            exe: PathBuf::from(r"C:\Program Files\Notepad++\notepad++.exe"),
+            args: None,
+        };
+
+        assert_eq!(
+            plan_entry_launch(&doc, Some(&editor), None),
+            LaunchPlan::OriginatingExe {
+                program: r"C:\Program Files\Notepad++\notepad++.exe".to_owned(),
+                args: r#""C:\My Work\notes.txt""#.to_owned(),
+                working_dir: Some(r"C:\My Work".to_owned()),
+            }
+        );
+
+        let chrome_profile = OriginatingApp {
+            exe: PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            args: Some(r#"--profile-directory="Profile 2""#.to_owned()),
+        };
+        assert_eq!(
+            plan_entry_launch(&doc, Some(&chrome_profile), None),
+            LaunchPlan::OriginatingExe {
+                program: r"C:\Program Files\Google\Chrome\Application\chrome.exe".to_owned(),
+                args: r#"--profile-directory="Profile 2" "C:\My Work\notes.txt""#.to_owned(),
+                working_dir: Some(r"C:\My Work".to_owned()),
+            }
+        );
+
+        let mut task = make_entry("t1", "New Window", r"C:\Apps\Code.exe");
+        task.arguments = Some("--new-window".to_owned());
+        assert_eq!(
+            plan_entry_launch(&task, Some(&editor), None),
+            LaunchPlan::DirectExecute {
+                program: r"C:\Apps\Code.exe".to_owned(),
+                args: Some("--new-window".to_owned()),
+                working_dir: None,
+            }
+        );
+
+        let packaged_app = OriginatingApp {
+            exe: PathBuf::from(r"C:\Program Files\WindowsApps\Notepad\Notepad.exe"),
+            args: None,
+        };
+        assert_eq!(
+            plan_entry_launch(
+                &doc,
+                Some(&packaged_app),
+                Some("Microsoft.WindowsNotepad_8wekyb3d8bbwe!App")
+            ),
+            LaunchPlan::OriginatingAppUmid {
+                umid: "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App".to_owned(),
+                target: r"C:\My Work\notes.txt".to_owned(),
+            }
+        );
+
+        assert_eq!(
+            plan_entry_launch(&doc, None, None),
+            LaunchPlan::ShellOpen {
+                target: r"C:\My Work\notes.txt".to_owned(),
+            }
+        );
+
+        let explorer = OriginatingApp {
+            exe: PathBuf::from(r"C:\Windows\explorer.exe"),
+            args: None,
+        };
+        let ns = make_entry("ns1", "Home", "::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}");
+        assert_eq!(
+            plan_entry_launch(&ns, Some(&explorer), None),
+            LaunchPlan::IdListOrOpen {
+                target: "::{f874310e-b6b7-47dc-bc84-b9e6b38f5903}".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn preserves_shortcut_arguments_when_resolving_lnk() {
+        let from_lnk = originating_app_from_lnk_parts(
+            PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+            OsStr::new(r#"--profile-directory="Work""#),
+            None,
+        );
+        assert_eq!(
+            from_lnk,
+            Some(OriginatingApp {
+                exe: PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                args: Some(r#"--profile-directory="Work""#.to_owned()),
+            })
+        );
+
+        assert_eq!(
+            originating_app_from_lnk_parts(
+                PathBuf::from(r"C:\Program Files\WindowsApps\App\app.exe"),
+                OsStr::new("--flag"),
+                None,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn quotes_windows_arguments_safely() {
+        assert_eq!(
+            quote_windows_arg(r"C:\Work\notes.txt"),
+            r#""C:\Work\notes.txt""#
+        );
+        assert_eq!(quote_windows_arg(r"C:\"), r#""C:\\""#);
+        assert_eq!(
+            quote_windows_arg(r#"C:\Docs\a "quoted" file\"#),
+            r#""C:\Docs\a \"quoted\" file\\""#
+        );
+    }
+
+    #[test]
+    fn recognizes_launchable_win32_exes_and_excludes_windows_apps() {
+        assert!(is_launchable_win32_exe(Path::new(
+            r"C:\Program Files\Notepad++\notepad++.exe"
+        )));
+        assert!(!is_launchable_win32_exe(Path::new(
+            r"C:\Program Files\WindowsApps\App\app.exe"
+        )));
+        assert!(!is_launchable_win32_exe(Path::new(
+            r"C:\Users\me\Desktop\App.lnk"
+        )));
+    }
 }
