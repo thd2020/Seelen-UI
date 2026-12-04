@@ -116,7 +116,9 @@
     position: absolute;
     top: 0;
     right: 0;
-    translate: 25% -25%;
+    z-index: 1;
+    translate: min(25%, var(--config-padding, 0px)) calc(min(25%, var(--config-padding, 0px)) * -1);
+    pointer-events: none;
 
     display: flex;
     align-items: center;
@@ -156,7 +158,9 @@
     position: absolute;
     bottom: 0;
     right: 0;
-    translate: 25% -25%;
+    z-index: 1;
+    translate: min(25%, var(--config-padding, 0px)) -25%;
+    pointer-events: none;
 
     display: flex;
     align-items: center;
@@ -241,6 +245,7 @@
 
 .weg-item {
   position: relative;
+  isolation: isolate;
   display: flex;
   justify-content: center;
   align-items: center;
