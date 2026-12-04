@@ -569,6 +569,7 @@ slu_commands_declaration! {
         @webview()
         @fallible()
         weg_import_pinned_taskbar_items() -> usize,
+    WegResolveShortcutTarget = weg_resolve_shortcut_target(path: std::path::PathBuf) -> Option<std::path::PathBuf>,
     GetAppJumpList =
         @fallible()
         get_app_jump_list(
