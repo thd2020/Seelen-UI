@@ -1,10 +1,11 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
 };
 
 use seelen_core::system_state::{SysTrayIcon, SystrayIconAction, WindowHandle, WindowIdentity};
+use serde::{Deserialize, Serialize};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     UI::{
@@ -30,6 +31,7 @@ use crate::{
 use slu_ipc::messages::{IconEventData, TrayIconPatch, Win32TrayEvent};
 
 const ICON_VERSIONS_FILE: &str = "tray_icon_versions.json";
+const ICON_SESSIONS_FILE: &str = "tray_icons_session.json";
 
 /// Events that can be emitted by `Systray`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -90,8 +92,77 @@ impl TrayState {
         if removed.is_empty() {
             return false;
         }
+        self.remove_session_icons(&removed);
         self.release_unused_images();
         true
+    }
+
+    pub(super) fn init_session_cache(&self) {
+        let path = session_cache_path();
+        let cached = load_session_icons(&path);
+        if cached.is_empty() {
+            return;
+        }
+        let (restored, pruned) = restore_live_entries(
+            cached,
+            |identity| Window::try_from(identity).is_ok(),
+            |exe, uid| self.cached_version(exe, Some(uid)),
+        );
+
+        let mut persisted = HashMap::with_capacity(restored.len());
+        for (entry, icon) in restored {
+            if let Some(window_handle) = icon.window_handle {
+                self.track_owner(&icon.session_id, window_handle.handle);
+            }
+            self.icons.upsert(icon.session_id.clone(), icon);
+            persisted.insert(entry.session_id.clone(), entry);
+        }
+
+        let snapshot: Option<Vec<CachedTrayIcon>> = pruned.then(|| {
+            let mut entries: Vec<CachedTrayIcon> = persisted.values().cloned().collect();
+            entries.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+            entries
+        });
+        self.persisted_sessions
+            .with_lock(|sessions| *sessions = persisted);
+        if let Some(snapshot) = snapshot {
+            save_session_icons(&path, &snapshot);
+        }
+    }
+
+    fn sync_session_icon(&self, icon: &SysTrayIcon) {
+        let snapshot = self.persisted_sessions.with_lock(|sessions| {
+            let existing = sessions.get(&icon.session_id);
+            let next = CachedTrayIcon::from_icon(icon, existing)?;
+            if existing == Some(&next) {
+                return None;
+            }
+            sessions.insert(icon.session_id.clone(), next);
+            let mut entries: Vec<CachedTrayIcon> = sessions.values().cloned().collect();
+            entries.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+            Some(entries)
+        });
+        if let Some(snapshot) = snapshot {
+            save_session_icons(&session_cache_path(), &snapshot);
+        }
+    }
+
+    fn remove_session_icons(&self, session_ids: &[String]) {
+        let snapshot = self.persisted_sessions.with_lock(|sessions| {
+            let mut changed = false;
+            for id in session_ids {
+                changed |= sessions.remove(id).is_some();
+            }
+            if !changed {
+                return None;
+            }
+            let mut entries: Vec<CachedTrayIcon> = sessions.values().cloned().collect();
+            entries.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+            Some(entries)
+        });
+        if let Some(snapshot) = snapshot {
+            save_session_icons(&session_cache_path(), &snapshot);
+        }
     }
 
     pub(super) fn init_version_cache(&self) {
@@ -231,6 +302,7 @@ impl TrayState {
         log::trace!("Tray icon removed: {}", session_id);
         self.icons.remove(&session_id);
         self.owners.remove(&session_id);
+        self.remove_session_icons(std::slice::from_ref(&session_id));
         self.release_unused_images();
         self.notify_blink(BlinkMsg::Stop {
             id: session_id.clone(),
@@ -325,6 +397,7 @@ impl TrayState {
             }
             icons.insert(icon.session_id.clone(), icon.clone());
         });
+        self.sync_session_icon(&icon);
         Some(SystrayEvent::IconUpdate(icon))
     }
 
@@ -378,6 +451,7 @@ impl TrayState {
             self.track_owner(&icon.session_id, window_handle.handle);
         }
         self.icons.upsert(icon.session_id.clone(), icon.clone());
+        self.sync_session_icon(&icon);
         if let Some(handle) = icon.icon_handle {
             self.notify_blink(BlinkMsg::Handle(icon.session_id.clone(), handle));
         }
@@ -521,6 +595,101 @@ pub(super) struct SavedIconImage {
     is_glyph: bool,
 }
 
+/// Persisted snapshot of a live tray icon used to restore icons of apps that ignore
+/// `TaskbarCreated` across Seelen UI restarts once their owner `WindowIdentity` is verified.
+#[derive(Debug, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct CachedTrayIcon {
+    session_id: String,
+    executable_path: PathBuf,
+    uid: u32,
+    window_handle: WindowIdentity,
+    #[serde(default)]
+    guid: Option<uuid::Uuid>,
+    #[serde(default)]
+    tooltip: String,
+    #[serde(default)]
+    icon_path: Option<PathBuf>,
+    #[serde(default)]
+    icon_image_hash: Option<String>,
+    #[serde(default)]
+    is_glyph: bool,
+    callback_message: u32,
+    #[serde(default)]
+    version: Option<u32>,
+    #[serde(default = "default_true")]
+    is_visible: bool,
+}
+
+impl CachedTrayIcon {
+    /// Captures the stable session fields of an operable icon. Keeps the first captured icon
+    /// image path so blinking icon-handle swaps never churn the session file on disk.
+    fn from_icon(icon: &SysTrayIcon, existing: Option<&Self>) -> Option<Self> {
+        let window_handle = icon.window_handle.filter(|id| !id.is_handle_only())?;
+        let uid = icon.uid?;
+        let callback_message = icon.callback_message?;
+        if icon.session_id.is_empty() || icon.executable_path.as_os_str().is_empty() {
+            return None;
+        }
+        let (icon_path, icon_image_hash, is_glyph) = match existing {
+            Some(prev) if prev.icon_path.is_some() => (
+                prev.icon_path.clone(),
+                prev.icon_image_hash.clone(),
+                prev.is_glyph,
+            ),
+            _ => (
+                icon.icon_path.clone(),
+                icon.icon_image_hash.clone(),
+                icon.is_glyph,
+            ),
+        };
+        Some(Self {
+            session_id: icon.session_id.clone(),
+            executable_path: icon.executable_path.clone(),
+            uid,
+            window_handle,
+            guid: icon.guid,
+            tooltip: icon.tooltip.clone(),
+            icon_path,
+            icon_image_hash,
+            is_glyph,
+            callback_message,
+            version: icon.version,
+            is_visible: icon.is_visible,
+        })
+    }
+
+    fn into_sys_tray_icon(mut self, cached_version: Option<u32>) -> (Self, SysTrayIcon) {
+        if self.version.is_none() {
+            self.version = cached_version;
+        }
+        if self.icon_path.as_ref().is_some_and(|path| !path.exists()) {
+            self.icon_path = None;
+            self.icon_image_hash = None;
+            self.is_glyph = false;
+        }
+        let icon = SysTrayIcon {
+            session_id: self.session_id.clone(),
+            key: None,
+            executable_path: self.executable_path.clone(),
+            uid: Some(self.uid),
+            window_handle: Some(self.window_handle),
+            guid: self.guid,
+            tooltip: self.tooltip.clone(),
+            icon_handle: None,
+            icon_path: self.icon_path.clone(),
+            icon_image_hash: self.icon_image_hash.clone(),
+            is_glyph: self.is_glyph,
+            callback_message: Some(self.callback_message),
+            version: self.version,
+            is_visible: self.is_visible,
+            is_promoted: false,
+            is_blinking: false,
+        };
+        (self, icon)
+    }
+}
+
 /// Returns the id of the process that owns the window, if it exists.
 fn window_pid(handle: WindowHandle) -> Option<u32> {
     let mut pid = 0;
@@ -656,6 +825,52 @@ fn save_icon_versions(path: &Path, snapshot: &std::collections::HashMap<String, 
     atomic_write_file(path, &bytes).log_error();
 }
 
+fn session_cache_path() -> PathBuf {
+    SEELEN_COMMON.app_cache_dir().join(ICON_SESSIONS_FILE)
+}
+
+fn load_session_icons(path: &Path) -> Vec<CachedTrayIcon> {
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<CachedTrayIcon>>(&content).unwrap_or_default()
+}
+
+fn save_session_icons(path: &Path, snapshot: &[CachedTrayIcon]) {
+    let Ok(bytes) = serde_json::to_vec(snapshot) else {
+        return;
+    };
+    atomic_write_file(path, &bytes).log_error();
+}
+
+/// Keeps only cached entries whose owner window identity is still alive and non-handle-only.
+/// Returns `(restored_pairs, any_dropped)`.
+fn restore_live_entries(
+    entries: Vec<CachedTrayIcon>,
+    mut is_alive: impl FnMut(&WindowIdentity) -> bool,
+    mut cached_version: impl FnMut(&Path, u32) -> Option<u32>,
+) -> (Vec<(CachedTrayIcon, SysTrayIcon)>, bool) {
+    let mut restored = Vec::with_capacity(entries.len());
+    let mut dropped = false;
+    for entry in entries {
+        if entry.session_id.is_empty()
+            || entry.executable_path.as_os_str().is_empty()
+            || entry.window_handle.is_handle_only()
+            || !is_alive(&entry.window_handle)
+        {
+            dropped = true;
+            continue;
+        }
+        let fallback_version = cached_version(&entry.executable_path, entry.uid);
+        restored.push(entry.into_sys_tray_icon(fallback_version));
+    }
+    (restored, dropped)
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,6 +934,79 @@ mod tests {
 
         save_icon_versions(&path, &original);
         assert_eq!(load_icon_versions(&path), original);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_tray_icon_suppresses_blink_image_churn_and_round_trips() {
+        let dir = std::env::temp_dir().join(format!("slu_tray_sess_{}", std::process::id()));
+        let path = dir.join(ICON_SESSIONS_FILE);
+        let icon_file = dir.join("weixin.png");
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        std::fs::write(&icon_file, b"png").expect("icon file");
+
+        let mut icon = SysTrayIcon {
+            session_id: "46014a_0".to_string(),
+            key: None,
+            executable_path: PathBuf::from(r"C:\Program Files\Tencent\Weixin\Weixin.exe"),
+            uid: Some(0),
+            window_handle: Some(WindowIdentity {
+                handle: 0x46014a,
+                pid: 13000,
+                process_created_at: 123456,
+            }),
+            guid: None,
+            tooltip: "WeChat".to_string(),
+            icon_handle: Some(11),
+            icon_path: Some(icon_file.clone()),
+            icon_image_hash: Some("hash1".to_string()),
+            is_glyph: false,
+            callback_message: Some(33669),
+            version: Some(4),
+            is_visible: true,
+            is_promoted: false,
+            is_blinking: false,
+        };
+
+        let first = CachedTrayIcon::from_icon(&icon, None).expect("operable icon should cache");
+        icon.icon_handle = Some(22);
+        icon.icon_path = Some(dir.join("weixin_blink.png"));
+        icon.icon_image_hash = Some("hash2".to_string());
+        let second = CachedTrayIcon::from_icon(&icon, Some(&first)).expect("still cacheable");
+        assert_eq!(
+            first, second,
+            "blink image swaps must not trigger session cache rewrites"
+        );
+
+        save_session_icons(&path, std::slice::from_ref(&first));
+        let loaded = load_session_icons(&path);
+        assert_eq!(loaded, vec![first.clone()]);
+
+        let dead = CachedTrayIcon {
+            session_id: "dead_0".to_string(),
+            window_handle: WindowIdentity {
+                handle: 0x9999,
+                pid: 99999,
+                process_created_at: 1,
+            },
+            ..first.clone()
+        };
+        let handle_only = CachedTrayIcon {
+            session_id: "handle_only_0".to_string(),
+            window_handle: WindowIdentity::from_handle(0x1234),
+            ..first.clone()
+        };
+        let (restored, dropped) = restore_live_entries(
+            vec![first.clone(), dead, handle_only],
+            |id| id.handle == 0x46014a && id.pid == 13000,
+            |_, _| Some(4),
+        );
+        assert!(dropped);
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored[0].1.session_id, "46014a_0");
+        assert_eq!(restored[0].1.version, Some(4));
+        assert_eq!(restored[0].1.icon_path, Some(icon_file));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

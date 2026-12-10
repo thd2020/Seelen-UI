@@ -23,7 +23,7 @@
   import { pickNextWindowToFocus, shouldCycleWindowsOnClick } from "../../windowCycle.ts";
   import { CssHandled } from "libs/ui/svelte/utils/animations.ts";
   import {
-    findBlinkingTrayIcon,
+    findRestorableTrayIcon,
     getBadge,
     isTrayBlinkingForItem,
     markAppSeen,
@@ -128,21 +128,28 @@
     lastCycled = null;
     const win = windows[0];
     if (!win) {
-      let blinkingTray: ReturnType<typeof findBlinkingTrayIcon>;
-      if (blinkingTraySignature && isShortcutPath(item.path)) {
-        const resolvedTarget = await resolveShortcutTarget(item.path, true);
-        blinkingTray = findBlinkingTrayIcon(item, windows, resolvedTarget);
-      } else {
-        blinkingTray = findBlinkingTrayIcon(item, windows);
+      let resolvedTarget: string | null | undefined;
+      if (trayIcons.value.length > 0 && isShortcutPath(item.path)) {
+        resolvedTarget = await resolveShortcutTarget(item.path, true);
       }
-      if (blinkingTray) {
-        invoke(SeelenCommand.SendSystemTrayIconAction, {
-          id: blinkingTray.sessionId,
-          action: SystrayIconAction.LeftClick,
-        }).catch(console.error);
-      } else {
-        launchItem(item, false);
+      const candidateTray = findRestorableTrayIcon(item, windows, resolvedTarget);
+      if (candidateTray) {
+        // Re-query the backend so dead icons from exited/crashed apps are pruned first.
+        const liveIcons = await invoke(SeelenCommand.GetSystemTrayIcons).catch(() => null);
+        const liveTray = liveIcons ? findRestorableTrayIcon(item, windows, resolvedTarget, liveIcons) : candidateTray;
+        if (liveTray) {
+          try {
+            await invoke(SeelenCommand.SendSystemTrayIconAction, {
+              id: liveTray.sessionId,
+              action: SystrayIconAction.LeftClick,
+            });
+            return;
+          } catch (err) {
+            console.error(err);
+          }
+        }
       }
+      launchItem(item, false);
     } else {
       dismissPreviewWidget();
       invoke(SeelenCommand.WegToggleWindowState, {

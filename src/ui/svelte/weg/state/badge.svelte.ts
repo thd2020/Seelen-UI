@@ -6,7 +6,7 @@ import { type AppNotification, BadgeGlyph, type SysTrayIcon, type UserAppWindow 
 import type { IconName } from "libs/ui/icons";
 import { untrack } from "svelte";
 import { SvelteMap } from "svelte/reactivity";
-import { isShortcutPath, matchBlinkingTrayIcon } from "./trayBlink.ts";
+import { isShortcutPath, matchBlinkingTrayIcon, matchRestorableTrayIcon } from "./trayBlink.ts";
 
 const SEEN_STORAGE_KEY = "notifications-seen-at";
 
@@ -101,6 +101,17 @@ export function findBlinkingTrayIcon(
   const key = isShortcutPath(item.path) ? normalizeShortcutKey(item.path) : null;
   const target = resolvedTargetPath !== undefined ? resolvedTargetPath : key ? shortcutTargets[key] : null;
   return matchBlinkingTrayIcon(item, windows, trayIcons.value, target);
+}
+
+export function findRestorableTrayIcon(
+  item: AppOrFileWegItem,
+  windows: UserAppWindow[],
+  resolvedTargetPath?: string | null,
+  icons: readonly SysTrayIcon[] = trayIcons.value,
+): SysTrayIcon | null {
+  const key = isShortcutPath(item.path) ? normalizeShortcutKey(item.path) : null;
+  const target = resolvedTargetPath !== undefined ? resolvedTargetPath : key ? shortcutTargets[key] : null;
+  return matchRestorableTrayIcon(item, windows, icons, target);
 }
 
 export function isTrayBlinkingForItem(item: AppOrFileWegItem, windows: UserAppWindow[]): boolean {

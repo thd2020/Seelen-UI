@@ -37,7 +37,10 @@ use crate::{
     },
 };
 
-use self::{tray_hook_loader::TrayHookLoader, tray_icon::SavedIconImage};
+use self::{
+    tray_hook_loader::TrayHookLoader,
+    tray_icon::{CachedTrayIcon, SavedIconImage},
+};
 
 /// Settings Explorer keeps for the icons (Windows 11 only), read once to import them.
 const NOTIFY_ICON_SETTINGS: &str = "Control Panel\\NotifyIconSettings";
@@ -60,6 +63,7 @@ impl SystemTraySystem for WindowsSystemTray {
                 owners: SyncHashMap::new(),
                 images: SyncHashMap::new(),
                 icon_versions: SyncHashMap::new(),
+                persisted_sessions: SyncHashMap::new(),
                 on_event: OnceLock::new(),
                 blink_tx: OnceLock::new(),
                 toast_bridge_tx: OnceLock::new(),
@@ -76,6 +80,7 @@ impl SystemTraySystem for WindowsSystemTray {
     {
         let _ = self.state.on_event.set(Box::new(on_event));
         self.state.init_version_cache();
+        self.state.init_session_cache();
         let bridge_tx = toast_bridge::spawn_toast_bridge(self.state.clone());
         let _ = self.state.toast_bridge_tx.set(bridge_tx.clone());
         self.toast_bridge_tx = Some(bridge_tx);
@@ -235,6 +240,9 @@ pub(super) struct TrayState {
     /// Last known shell protocol version (3 or 4) per `(executable_path, uid)` so icons
     /// discovered mid-session via `NIM_MODIFY` keep their click/menu protocol across restarts.
     icon_versions: SyncHashMap<String, u32>,
+    /// Persisted live tray icon metadata so apps that skip `TaskbarCreated` (e.g. Qt6 Weixin 4.x)
+    /// stay tracked and clickable across Seelen UI restarts without waiting for a blink/modify.
+    persisted_sessions: SyncHashMap<String, CachedTrayIcon>,
     on_event: OnceLock<EventCallback>,
     blink_tx: OnceLock<crossbeam_channel::Sender<blink::BlinkMsg>>,
     toast_bridge_tx: OnceLock<crossbeam_channel::Sender<toast_bridge::BridgeMsg>>,
