@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use base64::Engine;
 use tauri::webview_version;
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
@@ -5,6 +7,10 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use crate::{app::get_app_handle, error::Result};
 
 use super::IntegrityError;
+
+/// Cold WebView2 startup (especially right after an update while AV scans the new binary and
+/// startup scans the Start menu) routinely takes 3-5s on Windows 10.
+const WEBVIEW_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub fn validate_webview_runtime() -> std::result::Result<(), IntegrityError> {
     match webview_version() {
@@ -67,30 +73,46 @@ fn open_webview2_download() -> Result<()> {
 pub async fn check_for_webview_optimal_state() -> bool {
     log::info!("Testing webview optimal state...");
 
-    let (tx, rx) = tokio::sync::oneshot::channel();
+    let (tx, rx) = tokio::sync::oneshot::channel::<Result<()>>();
 
     std::thread::spawn(|| {
-        let label = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("@seelen/integrity");
-        let window = tauri::WebviewWindowBuilder::new(
-            get_app_handle(),
-            &label,
-            tauri::WebviewUrl::App("vanilla/integrity/index.html".into()),
-        )
-        .visible(false)
-        .build()?;
-        crate::widgets::webview::native_window(&window)?; // build could not fail so we check for the handle.
-        window.destroy()?; // close the fake window
-        let _ = tx.send(());
-        Result::Ok(())
+        let result = (|| -> Result<()> {
+            let label =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("@seelen/integrity");
+            let window = tauri::WebviewWindowBuilder::new(
+                get_app_handle(),
+                &label,
+                tauri::WebviewUrl::App("vanilla/integrity/index.html".into()),
+            )
+            .visible(false)
+            .build()?;
+            crate::widgets::webview::native_window(&window)?; // build could not fail so we check for the handle.
+            window.destroy()?; // close the fake window
+            Ok(())
+        })();
+        let _ = tx.send(result);
     });
 
     tokio::select! {
-        _ = rx => {
-            log::info!("Webview optimal state confirmed.");
-            true
-        }
-        _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {
-            log::error!("Webview optimal state check timed out.");
+        res = rx => match res {
+            Ok(Ok(())) => {
+                log::info!("Webview optimal state confirmed.");
+                true
+            }
+            Ok(Err(err)) => {
+                log::error!("Webview optimal state check failed: {err}");
+                false
+            }
+            Err(_) => {
+                log::error!("Webview optimal state check thread exited unexpectedly.");
+                false
+            }
+        },
+        _ = tokio::time::sleep(WEBVIEW_CHECK_TIMEOUT) => {
+            log::error!(
+                "Webview optimal state check timed out after {}s.",
+                WEBVIEW_CHECK_TIMEOUT.as_secs()
+            );
             false
         }
     }
