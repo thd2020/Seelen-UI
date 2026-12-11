@@ -19,7 +19,10 @@ pub fn apply_settings(state: &AppSettings) {
 }
 
 impl crate::tauri_handlers::Handlers {
-    pub fn toggle_native_notification_center() -> Result<()> {
-        NativeNotificationCenterManager::instance().toggle()
+    pub fn toggle_native_notification_center(webview: tauri::WebviewWindow) -> Result<()> {
+        let anchor_window = crate::widgets::webview::native_window(&webview)
+            .ok()
+            .map(|window| window.handle());
+        NativeNotificationCenterManager::instance().toggle(anchor_window)
     }
 }

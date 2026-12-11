@@ -289,18 +289,31 @@ fn rewrite_transition(
     let rc4 = unsafe { prc4.as_ref().copied() };
     // Prefer destination rects or window placement over rc2, because rc2 sits off-screen to the
     // right and can land inside an adjacent monitor in multi-monitor setups.
-    let screen = rc4
+    let source_screen = rc4
         .and_then(|rect| Screen::for_rect(&rect))
         .or_else(|| Screen::for_window(hwnd))
         .or_else(|| rc2.and_then(|rect| Screen::for_rect(&rect)))?;
+    let source_monitor_height = source_screen.monitor_height();
+    let target_screen = super::fresh_target_monitor_point()
+        .and_then(|(x, y)| Screen::for_point(x, y))
+        .unwrap_or(source_screen);
 
-    rewrite_transition_rects(target, rc2, rc4, screen.monitor, screen.work, screen.dpi)
+    rewrite_transition_rects(
+        target,
+        rc2,
+        rc4,
+        source_monitor_height,
+        target_screen.monitor,
+        target_screen.work,
+        target_screen.dpi,
+    )
 }
 
 fn rewrite_transition_rects(
     target: u32,
     rc2: Option<RECT>,
     rc4: Option<RECT>,
+    source_monitor_height: i32,
     monitor: RECT,
     work: RECT,
     dpi: u32,
@@ -309,9 +322,9 @@ fn rewrite_transition_rects(
         return None;
     }
     let reference = rc4.or(rc2)?;
-    let monitor_height = monitor.bottom - monitor.top;
     let ref_height = reference.bottom - reference.top;
-    if monitor_height <= 0 || ref_height <= 0 || ref_height < monitor_height * 6 / 10 {
+    if source_monitor_height <= 0 || ref_height <= 0 || ref_height < source_monitor_height * 6 / 10
+    {
         return None;
     }
 
@@ -499,6 +512,7 @@ mod tests {
             0x03A0_002A,
             Some(rc_start),
             Some(rc_dest),
+            1080,
             MONITOR,
             WORK,
             96,
@@ -552,6 +566,7 @@ mod tests {
             0x03A0_002A,
             Some(rc_start),
             Some(rc_dest),
+            1080,
             MONITOR,
             WORK,
             96,
@@ -595,6 +610,7 @@ mod tests {
             0x03A0_002A,
             Some(rc_start),
             Some(rc_dest),
+            1620,
             monitor,
             work,
             144,
@@ -641,7 +657,7 @@ mod tests {
 
         // Close transition passes NULL rects.
         assert_eq!(
-            rewrite_transition_rects(0x2200_002A, None, None, MONITOR, WORK, 96),
+            rewrite_transition_rects(0x2200_002A, None, None, 1080, MONITOR, WORK, 96),
             None
         );
 
@@ -651,6 +667,7 @@ mod tests {
                 0x03A0_002B,
                 Some(full_start),
                 Some(full_dest),
+                1080,
                 MONITOR,
                 WORK,
                 96
@@ -676,11 +693,74 @@ mod tests {
                 0x03A0_002A,
                 Some(short_start),
                 Some(short_dest),
+                1080,
                 MONITOR,
                 WORK,
                 96
             ),
             None
+        );
+    }
+
+    #[test]
+    fn rewrites_primary_transition_onto_secondary_monitor_with_different_height() {
+        // Explorer animates on primary (1080p), while user clicked the bell on secondary (4K 150%).
+        let rc_start = RECT {
+            left: 1920,
+            top: 0,
+            right: 2316,
+            bottom: 1080,
+        };
+        let rc_dest = RECT {
+            left: 1524,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let sec_monitor = RECT {
+            left: 1920,
+            top: 0,
+            right: 5760,
+            bottom: 2160,
+        };
+        let sec_work = RECT {
+            left: 1920,
+            top: 42,
+            right: 5760,
+            bottom: 2160,
+        };
+
+        let rw = rewrite_transition_rects(
+            0x03A0_002A,
+            Some(rc_start),
+            Some(rc_dest),
+            1080,
+            sec_monitor,
+            sec_work,
+            144,
+        )
+        .expect("must classify using primary height and animate onto secondary monitor");
+
+        let card_w = CARD_WIDTH * 3 / 2;
+        let card_h = CARD_HEIGHT * 3 / 2;
+        let gap = CARD_GAP * 3 / 2;
+        assert_eq!(
+            rw.dest,
+            RECT {
+                left: 5760 - gap - card_w,
+                top: 42 + gap,
+                right: 5760 - gap,
+                bottom: 42 + gap + card_h,
+            }
+        );
+        assert_eq!(
+            rw.start,
+            RECT {
+                left: 5760,
+                top: 42 + gap,
+                right: 5760 + card_w,
+                bottom: 42 + gap + card_h,
+            }
         );
     }
 }

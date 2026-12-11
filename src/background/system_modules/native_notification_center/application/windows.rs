@@ -29,12 +29,18 @@ use std::{
 use slu_ipc::notification_center::{
     ATTACH_ACK, ATTACH_MESSAGE, CARD_HEIGHT, DETACH_MESSAGE, EXPLORER_ATTACH_MESSAGE,
     EXPLORER_DETACH_MESSAGE, EXPLORER_HOOK_PROC, HOOK_PROC, HOST_PACKAGE_FAMILY, ICONS_FOLDER,
+    TARGET_MONITOR_FILE, format_target_monitor,
 };
 use windows::{
     Win32::{
-        Foundation::{CloseHandle, HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Foundation::{CloseHandle, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::Gdi::{
+            GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+            MonitorFromWindow,
+        },
         System::{
             LibraryLoader::{GetProcAddress, LoadLibraryW},
+            SystemInformation::GetTickCount64,
             Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess},
         },
         UI::{
@@ -44,8 +50,9 @@ use windows::{
                 MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_ESCAPE,
             },
             WindowsAndMessaging::{
-                FindWindowExW, GetWindowRect, HHOOK, HOOKPROC, IsWindow, RegisterWindowMessageW,
-                SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetWindowsHookExW, WH_CALLWNDPROC,
+                FindWindowExW, GetCursorPos, GetWindowRect, HHOOK, HOOKPROC, IsWindow,
+                RegisterWindowMessageW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, SetWindowsHookExW,
+                WH_CALLWNDPROC,
             },
         },
     },
@@ -63,7 +70,7 @@ use crate::{
     system_modules::native_notification_center::domain::{
         NativeNotificationCenterSystem, ThemeIcons,
     },
-    utils::{lock_free::TracedMutex, spawn_named_thread},
+    utils::{atomic_write_file, lock_free::TracedMutex, spawn_named_thread},
     windows_api::WindowsApi,
 };
 
@@ -76,8 +83,13 @@ const DLL_NAME: &str = "sluhk.dll";
 /// How long to wait for the host to take each message.
 const SEND_TIMEOUT_MS: u32 = 2000;
 /// A click outside the open center closes it right before the click lands: a toggle within this
-/// time of the center closing is that same click, and leaves it closed.
+/// time of the center closing on the same monitor is that same click, and leaves it closed.
 const JUST_CLOSED: Duration = Duration::from_millis(600);
+/// Max time to wait for Action Center to finish hiding before reopening it on another monitor.
+const CROSS_MONITOR_CLOSE_WAIT: Duration = Duration::from_millis(500);
+const CROSS_MONITOR_POLL_INTERVAL: Duration = Duration::from_millis(25);
+/// Brief settle time when switching monitors right after a click dismissed the old monitor's center.
+const CROSS_MONITOR_DISMISS_SETTLE: Duration = Duration::from_millis(150);
 
 pub struct WindowsNativeNotificationCenter {
     shared: Arc<Shared>,
@@ -129,7 +141,10 @@ impl NativeNotificationCenterSystem for WindowsNativeNotificationCenter {
             }
             WindowEvent::Cloaked | WindowEvent::Hidden => {
                 if is_host_window(&window) && is_center_sized(window.hwnd()) {
-                    *hook_shared.closed_at.lock() = Some(Instant::now());
+                    *hook_shared.closed_at.lock() = Some(ClosedCenter {
+                        at: Instant::now(),
+                        monitor: monitor_handle_for_window(window.hwnd()),
+                    });
                 }
             }
             WindowEvent::Destroyed => {
@@ -204,13 +219,16 @@ impl NativeNotificationCenterSystem for WindowsNativeNotificationCenter {
         Ok(())
     }
 
-    fn toggle(&self) -> Result<()> {
-        let existing = open_center().map(|window| window.handle());
-        if existing.is_none() {
-            let closed_at = *self.shared.closed_at.lock();
-            if closed_at.is_some_and(|at| at.elapsed() < JUST_CLOSED) {
-                return Ok(());
-            }
+    fn toggle(&self, anchor_window: Option<isize>) -> Result<()> {
+        let target = anchor_window
+            .and_then(|hwnd| monitor_target_for_window(HWND(hwnd as _)))
+            .or_else(monitor_target_for_cursor);
+        let existing =
+            open_center().map(|window| (window.handle(), monitor_handle_for_window(window.hwnd())));
+        let closed = *self.shared.closed_at.lock();
+        let action = decide_toggle_action(existing, closed, target, Instant::now());
+        if action == ToggleAction::Ignore {
+            return Ok(());
         }
         if self.shared.toggling.swap(true, Ordering::SeqCst) {
             return Ok(());
@@ -218,7 +236,7 @@ impl NativeNotificationCenterSystem for WindowsNativeNotificationCenter {
         let shared = self.shared.clone();
         spawn_named_thread("Notification Center Toggle", move || {
             let _guard = ToggleGuard(&shared.toggling);
-            toggle_worker(existing);
+            toggle_worker(action);
         });
         Ok(())
     }
@@ -238,9 +256,35 @@ struct Shared {
     failed: AtomicBool,
     /// Prevents overlapping toggle sequences while waiting to verify open/close.
     toggling: AtomicBool,
-    /// When the center last closed.
-    closed_at: TracedMutex<Option<Instant>>,
+    /// When and on which monitor the center last closed.
+    closed_at: TracedMutex<Option<ClosedCenter>>,
     icons_generation: AtomicUsize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ClosedCenter {
+    at: Instant,
+    monitor: Option<isize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MonitorTarget {
+    handle: isize,
+    center: (i32, i32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToggleAction {
+    Ignore,
+    Close(isize),
+    Open {
+        target: Option<MonitorTarget>,
+        settle: Duration,
+    },
+    MoveAndOpen {
+        close_hwnd: isize,
+        target: MonitorTarget,
+    },
 }
 
 enum WorkerCommand {
@@ -642,6 +686,9 @@ fn reattach_all(injection: &mut Option<Injection>, shared: &Shared) {
 }
 
 fn detach_all(injection: &mut Option<Injection>) {
+    if let Ok(dir) = host_local_state() {
+        let _ = std::fs::remove_file(dir.join(DLL_FOLDER).join(TARGET_MONITOR_FILE));
+    }
     let Some(mut inj) = injection.take() else {
         return;
     };
@@ -761,12 +808,125 @@ fn tray_window_handle() -> Option<isize> {
         .map(|hwnd| hwnd.0 as isize)
 }
 
-fn toggle_worker(existing: Option<isize>) {
-    if let Some(center_hwnd) = existing {
-        close_center_with_escape(HWND(center_hwnd as _)).log_error();
-    } else {
-        open_action_center().log_error();
+fn decide_toggle_action(
+    existing: Option<(isize, Option<isize>)>,
+    closed: Option<ClosedCenter>,
+    target: Option<MonitorTarget>,
+    now: Instant,
+) -> ToggleAction {
+    if let Some((hwnd, existing_monitor)) = existing {
+        return match target {
+            Some(t) if existing_monitor != Some(t.handle) => ToggleAction::MoveAndOpen {
+                close_hwnd: hwnd,
+                target: t,
+            },
+            _ => ToggleAction::Close(hwnd),
+        };
     }
+    if let Some(closed) = closed {
+        let elapsed = now.saturating_duration_since(closed.at);
+        if elapsed < JUST_CLOSED {
+            let same_monitor = match (closed.monitor, target) {
+                (Some(closed_mon), Some(t)) => closed_mon == t.handle,
+                _ => true,
+            };
+            if same_monitor {
+                return ToggleAction::Ignore;
+            }
+            let settle = CROSS_MONITOR_DISMISS_SETTLE.saturating_sub(elapsed);
+            return ToggleAction::Open { target, settle };
+        }
+    }
+    ToggleAction::Open {
+        target,
+        settle: Duration::ZERO,
+    }
+}
+
+fn toggle_worker(action: ToggleAction) {
+    match action {
+        ToggleAction::Ignore => {}
+        ToggleAction::Close(center_hwnd) => {
+            close_center_with_escape(HWND(center_hwnd as _)).log_error();
+        }
+        ToggleAction::Open { target, settle } => {
+            if !settle.is_zero() {
+                std::thread::sleep(settle);
+            }
+            write_target_monitor(target).log_error();
+            open_action_center().log_error();
+        }
+        ToggleAction::MoveAndOpen { close_hwnd, target } => {
+            close_center_with_escape(HWND(close_hwnd as _)).log_error();
+            wait_for_center_closed(CROSS_MONITOR_CLOSE_WAIT);
+            write_target_monitor(Some(target)).log_error();
+            open_action_center().log_error();
+        }
+    }
+}
+
+fn wait_for_center_closed(timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if open_center().is_none() {
+            std::thread::sleep(Duration::from_millis(50));
+            return;
+        }
+        std::thread::sleep(CROSS_MONITOR_POLL_INTERVAL);
+    }
+}
+
+fn write_target_monitor(target: Option<MonitorTarget>) -> Result<()> {
+    if !is_windows_10() {
+        return Ok(());
+    }
+    let Some(target) = target else {
+        return Ok(());
+    };
+    let path = host_local_state()?
+        .join(DLL_FOLDER)
+        .join(TARGET_MONITOR_FILE);
+    let tick_ms = unsafe { GetTickCount64() };
+    let content = format_target_monitor(target.center.0, target.center.1, tick_ms);
+    atomic_write_file(&path, content.as_bytes())
+}
+
+fn monitor_handle_for_window(hwnd: HWND) -> Option<isize> {
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    (!monitor.is_invalid()).then_some(monitor.0 as isize)
+}
+
+fn monitor_target_for_window(hwnd: HWND) -> Option<MonitorTarget> {
+    let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    monitor_target_from_handle(monitor)
+}
+
+fn monitor_target_for_cursor() -> Option<MonitorTarget> {
+    let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt) }.ok()?;
+    let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+    monitor_target_from_handle(monitor)
+}
+
+fn monitor_target_from_handle(monitor: HMONITOR) -> Option<MonitorTarget> {
+    if monitor.is_invalid() {
+        return None;
+    }
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return None;
+    }
+    let rect = info.rcMonitor;
+    Some(MonitorTarget {
+        handle: monitor.0 as isize,
+        center: (
+            rect.left + (rect.right - rect.left) / 2,
+            rect.top + (rect.bottom - rect.top) / 2,
+        ),
+    })
 }
 
 fn open_action_center() -> Result<()> {
@@ -955,5 +1115,71 @@ mod tests {
         assert_eq!(classify_attach_reply(1, ATTACH_ACK), AttachReply::Ack);
         assert_eq!(classify_attach_reply(1, 0), AttachReply::NotHandled);
         assert_eq!(classify_attach_reply(1, 123), AttachReply::NotHandled);
+    }
+
+    #[test]
+    fn toggle_action_handles_same_monitor_and_cross_monitor_clicks() {
+        let now = Instant::now();
+        let mon1 = MonitorTarget {
+            handle: 101,
+            center: (960, 540),
+        };
+        let mon2 = MonitorTarget {
+            handle: 202,
+            center: (2880, 540),
+        };
+
+        // Closed -> opens on clicked monitor immediately.
+        assert_eq!(
+            decide_toggle_action(None, None, Some(mon2), now),
+            ToggleAction::Open {
+                target: Some(mon2),
+                settle: Duration::ZERO,
+            }
+        );
+
+        // Open on mon1, clicked mon1 bell -> closes.
+        assert_eq!(
+            decide_toggle_action(Some((0x10, Some(101))), None, Some(mon1), now),
+            ToggleAction::Close(0x10)
+        );
+
+        // Open on mon1, clicked mon2 bell -> closes mon1 and opens on mon2.
+        assert_eq!(
+            decide_toggle_action(Some((0x10, Some(101))), None, Some(mon2), now),
+            ToggleAction::MoveAndOpen {
+                close_hwnd: 0x10,
+                target: mon2,
+            }
+        );
+
+        // Just closed on mon1 (100ms ago), clicked mon1 bell -> stays closed.
+        let closed_mon1 = ClosedCenter {
+            at: now,
+            monitor: Some(101),
+        };
+        assert_eq!(
+            decide_toggle_action(
+                None,
+                Some(closed_mon1),
+                Some(mon1),
+                now + Duration::from_millis(100)
+            ),
+            ToggleAction::Ignore
+        );
+
+        // Just closed on mon1 (50ms ago) because clicking mon2 toolbar dismissed it -> opens on mon2.
+        assert_eq!(
+            decide_toggle_action(
+                None,
+                Some(closed_mon1),
+                Some(mon2),
+                now + Duration::from_millis(50)
+            ),
+            ToggleAction::Open {
+                target: Some(mon2),
+                settle: Duration::from_millis(100),
+            }
+        );
     }
 }

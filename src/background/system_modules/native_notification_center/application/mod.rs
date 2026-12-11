@@ -56,8 +56,8 @@ impl NativeNotificationCenterManager {
         self.platform.set_enabled(enabled)
     }
 
-    pub fn toggle(&self) -> Result<()> {
-        self.platform.toggle()
+    pub fn toggle(&self, anchor_window: Option<isize>) -> Result<()> {
+        self.platform.toggle(anchor_window)
     }
 }
 

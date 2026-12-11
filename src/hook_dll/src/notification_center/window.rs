@@ -18,13 +18,13 @@ use std::{
 
 use slu_ipc::notification_center::{CARD_GAP, CARD_HEIGHT, CARD_WIDTH};
 use windows::Win32::{
-    Foundation::{HWND, RECT},
+    Foundation::{HWND, POINT, RECT},
     Graphics::{
         Dwm::{DWMWA_TRANSITIONS_FORCEDISABLED, DwmSetWindowAttribute},
         Gdi::{
             CombineRgn, CreateRectRgn, DeleteObject, GetMonitorInfoW, GetWindowRgnBox, HMONITOR,
-            HRGN, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, MonitorFromWindow,
-            RGN_DIFF, RGN_ERROR, SetWindowRgn,
+            HRGN, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromRect,
+            MonitorFromWindow, RGN_DIFF, RGN_ERROR, SetWindowRgn,
         },
     },
     UI::{
@@ -62,11 +62,10 @@ static KINDS: LazyLock<Mutex<HashMap<isize, Kind>>> = LazyLock::new(|| Mutex::ne
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
-    Center,
+    /// The notification center, with the target monitor point pinned for the current open session.
+    Center { target: Option<(i32, i32)> },
     /// A banner, with the window size its shape was cut for.
-    Banner {
-        shaped: (i32, i32),
-    },
+    Banner { shaped: (i32, i32) },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,6 +89,10 @@ pub(super) struct Screen {
 impl Screen {
     pub(super) fn for_rect(rect: &RECT) -> Option<Self> {
         Self::new(unsafe { MonitorFromRect(rect, MONITOR_DEFAULTTONEAREST) })
+    }
+
+    pub(super) fn for_point(x: i32, y: i32) -> Option<Self> {
+        Self::new(unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) })
     }
 
     pub(super) fn for_window(hwnd: HWND) -> Option<Self> {
@@ -155,6 +158,14 @@ pub fn on_show(hwnd: HWND) {
     ensure_card(hwnd);
 }
 
+pub fn on_hide(hwnd: HWND) {
+    if let Ok(mut kinds) = KINDS.lock()
+        && let Some(Kind::Center { target }) = kinds.get_mut(&(hwnd.0 as isize))
+    {
+        *target = None;
+    }
+}
+
 /// Re-checks every known toast banner's position and rounded shape (e.g. when a reused banner is
 /// shown via DWM uncloak without emitting a fresh `WM_WINDOWPOSCHANGING`).
 pub fn ensure_known_banners() {
@@ -165,7 +176,7 @@ pub fn ensure_known_banners() {
                 .iter()
                 .filter_map(|(&hwnd, &kind)| match kind {
                     Kind::Banner { shaped } => Some((hwnd, shaped)),
-                    Kind::Center => None,
+                    Kind::Center { .. } => None,
                 })
                 .collect()
         })
@@ -195,7 +206,7 @@ pub fn on_set_window_pos(
 
     let current = window_rect(hwnd);
     if let Some((screen, rw)) = plan_rewrite(hwnd, current, x, y, cx, cy, flags) {
-        if rw.kind == Kind::Center {
+        if matches!(rw.kind, Kind::Center { .. }) {
             restore_transitions(hwnd);
         }
         set_kind(hwnd, rw.kind);
@@ -218,7 +229,7 @@ pub fn on_pos_changing(hwnd: HWND, pos: &mut WINDOWPOS) {
     else {
         return;
     };
-    if rw.kind == Kind::Center {
+    if matches!(rw.kind, Kind::Center { .. }) {
         restore_transitions(hwnd);
     }
     pos.x = rw.x;
@@ -280,9 +291,11 @@ fn compute_pos_rewrite(
     cy: i32,
     flags: SET_WINDOW_POS_FLAGS,
     existing_kind: Option<Kind>,
-    screen_monitor_height: i32,
-    screen_work: RECT,
-    card: RECT,
+    source_monitor_height: i32,
+    source_work: RECT,
+    source_card: RECT,
+    center_card: RECT,
+    center_target: Option<(i32, i32)>,
     banner_top: i32,
     bottom_zone: i32,
     right_margin: i32,
@@ -296,9 +309,17 @@ fn compute_pos_rewrite(
         proposed.right - proposed.left,
         proposed.bottom - proposed.top,
     );
-    let (card_w, card_h) = (card.right - card.left, card.bottom - card.top);
-    let is_center = existing_kind == Some(Kind::Center)
-        || h >= screen_monitor_height * 6 / 10
+    let (source_card_w, source_card_h) = (
+        source_card.right - source_card.left,
+        source_card.bottom - source_card.top,
+    );
+    let (card_w, card_h) = (
+        center_card.right - center_card.left,
+        center_card.bottom - center_card.top,
+    );
+    let is_center = matches!(existing_kind, Some(Kind::Center { .. }))
+        || h >= source_monitor_height * 6 / 10
+        || (w, h) == (source_card_w, source_card_h)
         || (w, h) == (card_w, card_h);
 
     if is_center {
@@ -317,24 +338,29 @@ fn compute_pos_rewrite(
             out_flags &= !SWP_NOSIZE;
             (card_w, card_h, Some((card_w, card_h)))
         };
+        let target = if flags.contains(SWP_HIDEWINDOW) {
+            None
+        } else {
+            center_target
+        };
         return Some(PosRewrite {
-            x: card.left,
-            y: card.top,
+            x: center_card.left,
+            y: center_card.top,
             cx: out_cx,
             cy: out_cy,
             flags: out_flags,
-            kind: Kind::Center,
+            kind: Kind::Center { target },
             shape_center,
         });
     }
 
-    if h <= 0 || h >= screen_monitor_height / 2 {
+    if h <= 0 || h >= source_monitor_height / 2 {
         return None;
     }
 
     let target_y = reposition_bottom_right_banner(
         proposed,
-        screen_work,
+        source_work,
         banner_top,
         bottom_zone,
         right_margin,
@@ -363,16 +389,37 @@ fn plan_rewrite(
     cy: i32,
     flags: SET_WINDOW_POS_FLAGS,
 ) -> Option<(Screen, PosRewrite)> {
+    let existing = kind(hwnd);
+    if flags.contains(SWP_HIDEWINDOW) && matches!(existing, Some(Kind::Center { .. })) {
+        on_hide(hwnd);
+    }
+
     let (proposed, _) = proposed_rect(current, x, y, cx, cy, flags);
     let (w, h) = (
         proposed.right - proposed.left,
         proposed.bottom - proposed.top,
     );
-    let screen = if w == 0 || h == 0 {
+    let source_screen = if w == 0 || h == 0 {
         Screen::for_window(hwnd).or_else(|| Screen::for_rect(&proposed))
     } else {
         Screen::for_rect(&proposed)
     }?;
+
+    let existing_target = match existing {
+        Some(Kind::Center { target }) => target,
+        _ => None,
+    };
+    let center_target = if flags.contains(SWP_HIDEWINDOW) {
+        None
+    } else {
+        super::fresh_target_monitor_point().or(existing_target)
+    };
+    let target_screen = center_target.and_then(|(px, py)| Screen::for_point(px, py));
+    let source_card = source_screen.card_rect();
+    let center_card = target_screen
+        .as_ref()
+        .map_or(source_card, Screen::card_rect);
+
     let rewrite = compute_pos_rewrite(
         current,
         x,
@@ -380,15 +427,22 @@ fn plan_rewrite(
         cx,
         cy,
         flags,
-        kind(hwnd),
-        screen.monitor_height(),
-        screen.work,
-        screen.card_rect(),
-        screen.banner_top(),
-        screen.scale(BANNER_BOTTOM_ZONE),
-        screen.scale(BANNER_RIGHT_MARGIN),
+        existing,
+        source_screen.monitor_height(),
+        source_screen.work,
+        source_card,
+        center_card,
+        center_target,
+        source_screen.banner_top(),
+        source_screen.scale(BANNER_BOTTOM_ZONE),
+        source_screen.scale(BANNER_RIGHT_MARGIN),
     )?;
-    Some((screen, rewrite))
+    let out_screen = if matches!(rewrite.kind, Kind::Center { .. }) {
+        target_screen.unwrap_or(source_screen)
+    } else {
+        source_screen
+    };
+    Some((out_screen, rewrite))
 }
 
 /// Returns the target `top` under the top bar for a banner/flyout currently proposed in the
@@ -485,67 +539,68 @@ fn ensure_banner(hwnd: HWND, current_shaped: Option<(i32, i32)>) {
 /// window the card's shape if it has none. The shell keeps the window's size from one opening to
 /// the next, so this also runs when the component attaches, not only on resizes.
 fn ensure_card(hwnd: HWND) {
-    let Some(screen) = Screen::for_window(hwnd) else {
+    let Some(source_screen) = Screen::for_window(hwnd) else {
         return;
     };
     let r = window_rect(hwnd);
     let (w, h) = (r.right - r.left, r.bottom - r.top);
-    let card = screen.card_rect();
-    let (card_w, card_h) = (card.right - card.left, card.bottom - card.top);
+    let source_card = source_screen.card_rect();
+    let (source_card_w, source_card_h) = (
+        source_card.right - source_card.left,
+        source_card.bottom - source_card.top,
+    );
+    let existing = kind(hwnd);
+    let existing_target = match existing {
+        Some(Kind::Center { target }) => target,
+        _ => None,
+    };
 
-    if h >= screen.monitor_height() * 6 / 10 {
-        restore_transitions(hwnd);
-        set_kind(hwnd, Kind::Center);
-        unsafe {
-            let _ = iat_hook::call_real_set_window_pos(
-                hwnd,
-                HWND::default(),
-                card.left,
-                card.top,
-                card_w,
-                card_h,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-        }
-        ensure_center_region(hwnd, card_w, card_h, screen.scale(CARD_RADIUS));
-        return;
-    }
+    let is_center = matches!(existing, Some(Kind::Center { .. }))
+        || h >= source_screen.monitor_height() * 6 / 10
+        || (w, h) == (source_card_w, source_card_h);
 
-    if (w, h) == (card_w, card_h) || kind(hwnd) == Some(Kind::Center) {
+    if is_center {
+        let target = super::fresh_target_monitor_point().or(existing_target);
+        let screen = target
+            .and_then(|(px, py)| Screen::for_point(px, py))
+            .unwrap_or(source_screen);
+        let card = screen.card_rect();
+        let (card_w, card_h) = (card.right - card.left, card.bottom - card.top);
+
         restore_transitions(hwnd);
-        set_kind(hwnd, Kind::Center);
-        if (r.left, r.top) != (card.left, card.top) {
-            unsafe {
-                let _ = iat_hook::call_real_set_window_pos(
-                    hwnd,
-                    HWND::default(),
-                    card.left,
-                    card.top,
-                    0,
-                    0,
-                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                );
-            }
-        }
+        set_kind(hwnd, Kind::Center { target });
         if w > 0 && h > 0 {
+            if (r.left, r.top, w, h) != (card.left, card.top, card_w, card_h) {
+                unsafe {
+                    let _ = iat_hook::call_real_set_window_pos(
+                        hwnd,
+                        HWND::default(),
+                        card.left,
+                        card.top,
+                        card_w,
+                        card_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+            }
             ensure_center_region(hwnd, card_w, card_h, screen.scale(CARD_RADIUS));
         }
         return;
     }
 
-    if let Some(Kind::Banner { shaped }) = kind(hwnd) {
+    if let Some(Kind::Banner { shaped }) = existing {
         ensure_banner(hwnd, Some(shaped));
         return;
     }
 
     if h > 0
-        && h < screen.monitor_height() / 2
+        && h < source_screen.monitor_height() / 2
         && reposition_bottom_right_banner(
             r,
-            screen.work,
-            screen.banner_top(),
-            screen.scale(BANNER_BOTTOM_ZONE),
-            screen.scale(BANNER_RIGHT_MARGIN),
+            source_screen.work,
+            source_screen.banner_top(),
+            source_screen.scale(BANNER_BOTTOM_ZONE),
+            source_screen.scale(BANNER_RIGHT_MARGIN),
         )
         .is_some()
     {
@@ -793,6 +848,8 @@ mod tests {
             MONITOR_HEIGHT,
             WORK,
             CARD,
+            CARD,
+            None,
             BANNER_TOP_POS,
             BOTTOM_ZONE,
             RIGHT_MARGIN,
@@ -808,8 +865,79 @@ mod tests {
                 .contains(SWP_NOSENDCHANGING | SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS)
         );
         assert!(!rw.flags.contains(SWP_NOMOVE | SWP_NOSIZE));
-        assert_eq!(rw.kind, Kind::Center);
+        assert_eq!(rw.kind, Kind::Center { target: None });
         assert_eq!(rw.shape_center, Some((CARD_WIDTH, CARD_HEIGHT)));
+    }
+
+    #[test]
+    fn routes_center_to_secondary_monitor_card_and_leaves_banners_on_source() {
+        let secondary_work = RECT {
+            left: 1920,
+            top: 28,
+            right: 3840,
+            bottom: 1080,
+        };
+        let secondary_card = card_rect_for_work(secondary_work, 144);
+        let secondary_w = secondary_card.right - secondary_card.left;
+        let secondary_h = secondary_card.bottom - secondary_card.top;
+
+        // Windows proposes full-height Action Center on Monitor 1 (1080p); target is Monitor 2 (150% DPI).
+        let center_rw = compute_pos_rewrite(
+            RECT::default(),
+            1524,
+            0,
+            CARD_WIDTH,
+            MONITOR_HEIGHT,
+            SWP_NOSENDCHANGING | SWP_SHOWWINDOW,
+            None,
+            MONITOR_HEIGHT,
+            WORK,
+            CARD,
+            secondary_card,
+            Some((2880, 540)),
+            BANNER_TOP_POS,
+            BOTTOM_ZONE,
+            RIGHT_MARGIN,
+        )
+        .expect("center must move to targeted secondary monitor");
+        assert_eq!(
+            (center_rw.x, center_rw.y, center_rw.cx, center_rw.cy),
+            (
+                secondary_card.left,
+                secondary_card.top,
+                secondary_w,
+                secondary_h
+            )
+        );
+        assert_eq!(
+            center_rw.kind,
+            Kind::Center {
+                target: Some((2880, 540))
+            }
+        );
+
+        // A toast banner on Monitor 1 must NOT be moved to Monitor 2 even while target is set.
+        let banner_rw = compute_pos_rewrite(
+            RECT::default(),
+            1500,
+            880,
+            420,
+            188,
+            SWP_NOSENDCHANGING | SWP_NOACTIVATE,
+            None,
+            MONITOR_HEIGHT,
+            WORK,
+            CARD,
+            secondary_card,
+            Some((2880, 540)),
+            BANNER_TOP_POS,
+            BOTTOM_ZONE,
+            RIGHT_MARGIN,
+        )
+        .expect("banner must stay on source monitor");
+        assert_eq!(banner_rw.x, 1500);
+        assert_eq!(banner_rw.y, BANNER_TOP_POS);
+        assert_eq!(banner_rw.kind, Kind::Banner { shaped: (0, 0) });
     }
 
     #[test]
@@ -821,10 +949,12 @@ mod tests {
             0,
             MONITOR_HEIGHT,
             SWP_NOSENDCHANGING | SWP_NOACTIVATE,
-            Some(Kind::Center),
+            Some(Kind::Center { target: None }),
             MONITOR_HEIGHT,
             WORK,
             CARD,
+            CARD,
+            None,
             BANNER_TOP_POS,
             BOTTOM_ZONE,
             RIGHT_MARGIN,
@@ -847,10 +977,12 @@ mod tests {
             0,
             0,
             SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            Some(Kind::Center),
+            Some(Kind::Center { target: None }),
             MONITOR_HEIGHT,
             WORK,
             CARD,
+            CARD,
+            None,
             BANNER_TOP_POS,
             BOTTOM_ZONE,
             RIGHT_MARGIN,
@@ -872,10 +1004,12 @@ mod tests {
             0,
             0,
             SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOSENDCHANGING,
-            Some(Kind::Center),
+            Some(Kind::Center { target: None }),
             MONITOR_HEIGHT,
             WORK,
             CARD,
+            CARD,
+            None,
             BANNER_TOP_POS,
             BOTTOM_ZONE,
             RIGHT_MARGIN,
@@ -904,6 +1038,8 @@ mod tests {
                 MONITOR_HEIGHT,
                 WORK,
                 CARD,
+                CARD,
+                None,
                 BANNER_TOP_POS,
                 BOTTOM_ZONE,
                 RIGHT_MARGIN,

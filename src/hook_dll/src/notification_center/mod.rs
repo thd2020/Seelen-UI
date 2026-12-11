@@ -46,6 +46,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::HashSet,
     panic::AssertUnwindSafe,
+    path::{Path, PathBuf},
     sync::{
         OnceLock,
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -53,21 +54,28 @@ use std::{
     time::{Duration, Instant},
 };
 
-use slu_ipc::notification_center::{ATTACH_ACK, ATTACH_MESSAGE, DETACH_MESSAGE};
+use slu_ipc::notification_center::{
+    ATTACH_ACK, ATTACH_MESSAGE, DETACH_MESSAGE, TARGET_MONITOR_FILE, parse_target_monitor,
+};
 use windows::{
     Foundation::EventHandler,
     Win32::{
         Foundation::{HANDLE, HMODULE, HWND, LPARAM, LRESULT, WPARAM},
-        System::LibraryLoader::{
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
-            GetModuleHandleExW,
+        System::{
+            LibraryLoader::{
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_PIN,
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleFileNameW,
+                GetModuleHandleExW,
+            },
+            SystemInformation::GetTickCount64,
         },
         UI::{
             Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
             WindowsAndMessaging::{
                 CWPSTRUCT, CallNextHookEx, GetPropW, IsWindow, KillTimer, RegisterWindowMessageW,
-                RemovePropW, SET_WINDOW_POS_FLAGS, SetPropW, SetTimer, WINDOWPOS, WM_ACTIVATE,
-                WM_NCDESTROY, WM_SHOWWINDOW, WM_TIMER, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING,
+                RemovePropW, SET_WINDOW_POS_FLAGS, SWP_HIDEWINDOW, SetPropW, SetTimer, WINDOWPOS,
+                WM_ACTIVATE, WM_NCDESTROY, WM_SHOWWINDOW, WM_TIMER, WM_WINDOWPOSCHANGED,
+                WM_WINDOWPOSCHANGING,
             },
         },
     },
@@ -309,6 +317,42 @@ pub(super) fn pin_this_module() {
     });
 }
 
+/// Directory containing this staged `sluhk-*.dll` (`ShellExperienceHost\LocalState\seelen-ui`),
+/// directly readable without COM in both `ShellExperienceHost.exe` and `explorer.exe`.
+pub(super) fn module_dir() -> Option<&'static Path> {
+    static DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DIR.get_or_init(|| unsafe {
+        let mut module = HMODULE::default();
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            PCWSTR(module_dir as *const u16),
+            &mut module,
+        )
+        .ok()?;
+        let mut buf = vec![0u16; 512];
+        loop {
+            let len = GetModuleFileNameW(Some(module), &mut buf) as usize;
+            if len == 0 {
+                return None;
+            }
+            if len < buf.len() {
+                let path = PathBuf::from(String::from_utf16_lossy(&buf[..len]));
+                return path.parent().map(Path::to_path_buf);
+            }
+            buf.resize(buf.len() * 2, 0);
+        }
+    })
+    .as_deref()
+}
+
+/// Reads the monitor point Seelen requested for an incoming Action Center open, if fresh.
+pub(super) fn fresh_target_monitor_point() -> Option<(i32, i32)> {
+    let path = module_dir()?.join(TARGET_MONITOR_FILE);
+    let text = std::fs::read_to_string(path).ok()?;
+    let now_tick = unsafe { GetTickCount64() };
+    parse_target_monitor(&text, now_tick)
+}
+
 unsafe extern "system" fn subclass_proc(
     hwnd: HWND,
     msg: u32,
@@ -335,13 +379,22 @@ unsafe extern "system" fn subclass_proc(
             return result;
         }
         WM_WINDOWPOSCHANGED => {
+            // SAFETY: lParam of WM_WINDOWPOSCHANGED points to the applied WINDOWPOS.
+            let hiding = unsafe { (lparam.0 as *const WINDOWPOS).as_ref() }
+                .is_some_and(|pos| pos.flags.contains(SWP_HIDEWINDOW));
             let result = unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
-            guard(|| window::on_pos_changed(hwnd));
+            if hiding {
+                guard(|| window::on_hide(hwnd));
+            } else {
+                guard(|| window::on_pos_changed(hwnd));
+            }
             return result;
         }
         WM_SHOWWINDOW => {
             if wparam.0 != 0 {
                 guard(|| window::on_show(hwnd));
+            } else {
+                guard(|| window::on_hide(hwnd));
             }
         }
         WM_TIMER if wparam.0 == TICK_TIMER_ID => {

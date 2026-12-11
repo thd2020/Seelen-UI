@@ -655,6 +655,7 @@ slu_commands_declaration! {
         notifications_close_all(),
     // Opens Windows' own notification center, or closes it when open (Windows 10).
     ToggleNativeNotificationCenter =
+        @webview()
         @fallible()
         toggle_native_notification_center(),
     ActivateNotification =

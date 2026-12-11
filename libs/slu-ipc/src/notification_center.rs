@@ -47,3 +47,61 @@ pub const CARD_WIDTH: i32 = 396;
 pub const CARD_HEIGHT: i32 = 560;
 /// Space between the card and the edges of the work area (under the top bar, and the right).
 pub const CARD_GAP: i32 = 8;
+
+/// File next to the staged `sluhk-*.dll` under the host's `LocalState\seelen-ui` holding the
+/// screen point and `GetTickCount64` timestamp of the monitor where Seelen asked to open the
+/// notification center. Both `ShellExperienceHost.exe` and `explorer.exe` read it synchronously.
+pub const TARGET_MONITOR_FILE: &str = "target-monitor.txt";
+
+/// How long a target-monitor request stays fresh for an incoming Action Center open.
+pub const TARGET_MONITOR_TTL_MS: u64 = 5_000;
+
+/// Encodes a monitor point and monotonic tick timestamp for [`TARGET_MONITOR_FILE`].
+pub fn format_target_monitor(x: i32, y: i32, tick_ms: u64) -> String {
+    format!("{x},{y},{tick_ms}\n")
+}
+
+/// Parses [`TARGET_MONITOR_FILE`] and returns its point only when `tick_ms` is within
+/// [`TARGET_MONITOR_TTL_MS`] of `now_tick_ms`.
+pub fn parse_target_monitor(text: &str, now_tick_ms: u64) -> Option<(i32, i32)> {
+    let line = text.lines().next()?.trim();
+    let mut parts = line.split(',');
+    let x: i32 = parts.next()?.trim().parse().ok()?;
+    let y: i32 = parts.next()?.trim().parse().ok()?;
+    let tick_ms: u64 = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let age_ms = now_tick_ms.checked_sub(tick_ms)?;
+    (age_ms <= TARGET_MONITOR_TTL_MS).then_some((x, y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_monitor_round_trips_and_enforces_ttl() {
+        let encoded = format_target_monitor(2880, 540, 10_000);
+        assert_eq!(parse_target_monitor(&encoded, 10_000), Some((2880, 540)));
+        assert_eq!(
+            parse_target_monitor(&encoded, 10_000 + TARGET_MONITOR_TTL_MS),
+            Some((2880, 540))
+        );
+        assert_eq!(
+            parse_target_monitor(&encoded, 10_000 + TARGET_MONITOR_TTL_MS + 1),
+            None
+        );
+        // Reject future timestamps (e.g. from before a reboot or corrupted file).
+        assert_eq!(parse_target_monitor(&encoded, 9_999), None);
+
+        // Negative monitor coordinates (monitors left of or above primary).
+        let negative = format_target_monitor(-960, -540, 20_000);
+        assert_eq!(parse_target_monitor(&negative, 20_100), Some((-960, -540)));
+
+        // Malformed lines are rejected.
+        assert_eq!(parse_target_monitor("", 20_000), None);
+        assert_eq!(parse_target_monitor("100,200", 20_000), None);
+        assert_eq!(parse_target_monitor("100,200,20000,extra", 20_000), None);
+    }
+}

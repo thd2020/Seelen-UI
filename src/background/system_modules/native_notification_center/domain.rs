@@ -18,8 +18,9 @@ pub trait NativeNotificationCenterSystem: Sized + Send + Sync {
     /// Gives the restyled notifications the theme's small app icons.
     fn set_icons(&self, icons: &ThemeIcons) -> Result<()>;
 
-    /// Opens the OS notification center, or closes it when it is open.
-    fn toggle(&self) -> Result<()>;
+    /// Opens the OS notification center on the monitor containing `anchor_window` (when given),
+    /// or closes it when it is already open on that monitor.
+    fn toggle(&self, anchor_window: Option<isize>) -> Result<()>;
 }
 
 /// Small app icons of a theme, for the notifications of the apps they stand for.
