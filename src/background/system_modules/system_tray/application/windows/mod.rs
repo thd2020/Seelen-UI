@@ -7,10 +7,7 @@ mod util;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicIsize, Ordering},
-    },
+    sync::{Arc, OnceLock, atomic::Ordering},
 };
 
 use seelen_core::system_state::{SysTrayIcon, SystrayIconAction, WindowHandle, WindowIdentity};
@@ -27,10 +24,7 @@ use crate::{
         window::Window,
     },
     system_modules::system_tray::domain::{SystemTrayEvent, SystemTraySystem, TrayIconConfig},
-    utils::{
-        lock_free::{SyncHashMap, TracedMutex},
-        spawn_named_thread,
-    },
+    utils::{lock_free::SyncHashMap, spawn_named_thread},
     windows_api::{
         WindowsApi,
         event_window::{WM_TASKBAR_CREATED, subscribe_to_background_window},
@@ -38,7 +32,7 @@ use crate::{
 };
 
 use self::{
-    tray_hook_loader::TrayHookLoader,
+    tray_hook_loader::{TrayHookLoader, TrayTarget},
     tray_icon::{CachedTrayIcon, SavedIconImage},
 };
 
@@ -49,9 +43,9 @@ type EventCallback = Box<dyn Fn(SystemTrayEvent) + Send + Sync>;
 
 pub struct WindowsSystemTray {
     state: Arc<TrayState>,
-    /// Injects the hook reporting the icons to the service. Dropping it removes the hook.
-    loader: Arc<TracedMutex<Option<TrayHookLoader>>>,
-    hooked_tray: Arc<AtomicIsize>,
+    /// Dedicated persistent worker that owns the tray `WH_CALLWNDPROC` hook so Windows does
+    /// not automatically destroy the `HHOOK` when a short-lived/pooled thread exits.
+    hook_tx: Option<crossbeam_channel::Sender<HookWorkerMsg>>,
     toast_bridge_tx: Option<crossbeam_channel::Sender<toast_bridge::BridgeMsg>>,
 }
 
@@ -68,8 +62,7 @@ impl SystemTraySystem for WindowsSystemTray {
                 blink_tx: OnceLock::new(),
                 toast_bridge_tx: OnceLock::new(),
             }),
-            loader: Arc::new(TracedMutex::new(None)),
-            hooked_tray: Arc::new(AtomicIsize::new(0)),
+            hook_tx: None,
             toast_bridge_tx: None,
         }
     }
@@ -106,63 +99,31 @@ impl SystemTraySystem for WindowsSystemTray {
             _ => {}
         });
 
+        let (hook_tx, hook_rx) = crossbeam_channel::unbounded();
+        let worker_state = self.state.clone();
+        spawn_named_thread("Tray Hook Worker", move || {
+            run_hook_worker(hook_rx, worker_state);
+        });
+        self.hook_tx = Some(hook_tx.clone());
+
         // Re-attach the tray hook whenever Explorer restarts with a new `Shell_TrayWnd`.
-        let loader_slot = self.loader.clone();
-        let hooked_tray = self.hooked_tray.clone();
-        let reattach_state = self.state.clone();
+        let bg_hook_tx = hook_tx.clone();
         subscribe_to_background_window(move |msg, _w_param, _l_param| {
             let taskbar_created = WM_TASKBAR_CREATED.load(Ordering::Relaxed);
-            if taskbar_created == u32::MAX || msg != taskbar_created {
-                return Ok(());
+            if taskbar_created != u32::MAX && msg == taskbar_created {
+                let _ = bg_hook_tx.send(HookWorkerMsg::TaskbarCreated);
             }
-
-            let Ok(shell_tray) = WindowsApi::find_window(None, None, None, Some("Shell_TrayWnd"))
-            else {
-                return Ok(());
-            };
-            let tray_addr = shell_tray.0 as isize;
-            if tray_addr == 0 || hooked_tray.load(Ordering::Acquire) == tray_addr {
-                return Ok(());
-            }
-            if hooked_tray.swap(tray_addr, Ordering::AcqRel) == tray_addr {
-                return Ok(());
-            }
-
-            let loader_slot = loader_slot.clone();
-            let hooked_tray = hooked_tray.clone();
-            let state = reattach_state.clone();
-            spawn_named_thread("Tray Hook Reattach", move || {
-                let shell_tray = windows::Win32::Foundation::HWND(tray_addr as _);
-                match TrayHookLoader::install(shell_tray) {
-                    Ok(new_loader) => {
-                        *loader_slot.lock() = Some(new_loader);
-                        log::info!(
-                            "Reattached system tray hook to new Shell_TrayWnd (0x{tray_addr:x})"
-                        );
-                        if state.prune_dead_icons() {
-                            state.notify_changed();
-                        }
-                        TrayHookLoader::refresh();
-                    }
-                    Err(err) => {
-                        log::warn!("Failed to reattach system tray hook to 0x{tray_addr:x}: {err}");
-                        let _ = hooked_tray.compare_exchange(
-                            tray_addr,
-                            0,
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
-                    }
-                }
-            });
             Ok(())
         });
 
-        log::trace!("Creating system tray hook loader");
-        let loader = TrayHookLoader::new()?;
-        self.hooked_tray
-            .store(loader.shell_tray_hwnd(), Ordering::Release);
-        *self.loader.lock() = Some(loader);
+        log::trace!("Attaching system tray hook on worker thread");
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        hook_tx
+            .send(HookWorkerMsg::AttachInitial(reply_tx))
+            .map_err(|_| "Tray hook worker stopped before initial attach")?;
+        reply_rx
+            .recv()
+            .map_err(|_| "Tray hook worker exited before replying to initial attach")??;
         Ok(())
     }
 
@@ -219,7 +180,9 @@ impl SystemTraySystem for WindowsSystemTray {
 
 impl Drop for WindowsSystemTray {
     fn drop(&mut self) {
-        *self.loader.lock() = None;
+        if let Some(tx) = self.hook_tx.take() {
+            let _ = tx.send(HookWorkerMsg::Shutdown);
+        }
         if let Some(tx) = self.toast_bridge_tx.take() {
             let _ = tx.send(toast_bridge::BridgeMsg::Shutdown);
         }
@@ -378,6 +341,12 @@ impl TrayState {
     }
 }
 
+enum HookWorkerMsg {
+    AttachInitial(crossbeam_channel::Sender<Result<()>>),
+    TaskbarCreated,
+    Shutdown,
+}
+
 /// Entry of an icon under `NotifyIconSettings`.
 struct RegistryNotifyIcon {
     key: String,
@@ -385,6 +354,96 @@ struct RegistryNotifyIcon {
     icon_guid: Option<uuid::Uuid>,
     icon_uid: Option<u32>,
     is_promoted: bool,
+}
+
+/// Runs on a dedicated persistent thread so `SetWindowsHookExW` hooks stay alive across
+/// Explorer restarts and are unhooked cleanly on shutdown.
+fn run_hook_worker(rx: crossbeam_channel::Receiver<HookWorkerMsg>, state: Arc<TrayState>) {
+    let mut active: Option<(TrayTarget, TrayHookLoader)> = None;
+    let mut resolve_target = TrayHookLoader::current_target;
+    let mut install = TrayHookLoader::install;
+    let mut on_reattached = |target: TrayTarget| {
+        log::info!(
+            "Reattached system tray hook to Shell_TrayWnd (0x{:x}, tid {})",
+            target.hwnd,
+            target.thread_id
+        );
+        if state.prune_dead_icons() {
+            state.notify_changed();
+        }
+    };
+    let mut refresh = TrayHookLoader::refresh;
+
+    while let Ok(msg) = rx.recv() {
+        if !handle_hook_worker_msg(
+            msg,
+            &mut active,
+            &mut resolve_target,
+            &mut install,
+            &mut on_reattached,
+            &mut refresh,
+        ) {
+            break;
+        }
+    }
+    drop(active);
+}
+
+fn handle_hook_worker_msg<H>(
+    msg: HookWorkerMsg,
+    active: &mut Option<(TrayTarget, H)>,
+    resolve_target: &mut impl FnMut() -> Result<TrayTarget>,
+    install: &mut impl FnMut(TrayTarget) -> Result<H>,
+    on_reattached: &mut impl FnMut(TrayTarget),
+    refresh: &mut impl FnMut(),
+) -> bool {
+    match msg {
+        HookWorkerMsg::AttachInitial(reply) => {
+            let result = attach_tray_target(active, resolve_target, install);
+            let newly_attached = matches!(result, Ok(Some(_)));
+            let _ = reply.send(result.map(|_| ()));
+            if newly_attached {
+                refresh();
+            }
+            true
+        }
+        HookWorkerMsg::TaskbarCreated => {
+            match attach_tray_target(active, resolve_target, install) {
+                Ok(Some(target)) => {
+                    on_reattached(target);
+                    refresh();
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    log::warn!("Failed to reattach system tray hook: {err}");
+                }
+            }
+            true
+        }
+        HookWorkerMsg::Shutdown => false,
+    }
+}
+
+fn attach_tray_target<H>(
+    active: &mut Option<(TrayTarget, H)>,
+    resolve_target: &mut impl FnMut() -> Result<TrayTarget>,
+    install: &mut impl FnMut(TrayTarget) -> Result<H>,
+) -> Result<Option<TrayTarget>> {
+    let candidate = resolve_target()?;
+    let current = active.as_ref().map(|(target, _)| *target);
+    if !should_reattach_tray(current, candidate) {
+        return Ok(None);
+    }
+    // Unhook the replaced Explorer instance before installing on the new one so log order
+    // stays chronological and a transient install failure leaves `active` empty for retry.
+    *active = None;
+    let hook = install(candidate)?;
+    *active = Some((candidate, hook));
+    Ok(Some(candidate))
+}
+
+fn should_reattach_tray(current: Option<TrayTarget>, candidate: TrayTarget) -> bool {
+    candidate.hwnd != 0 && candidate.thread_id != 0 && current != Some(candidate)
 }
 
 fn read_registry_notify_icon(settings: &RegKey, key: &str) -> Result<RegistryNotifyIcon> {
@@ -517,5 +576,223 @@ mod tests {
             Path::new(r"C:\Apps\WeChat.exe"),
             Path::new(r"C:\Apps\WeCom.exe")
         ));
+    }
+
+    #[test]
+    fn should_reattach_tray_skips_same_target_and_invalid_targets() {
+        let initial = TrayTarget {
+            hwnd: 0x1e116c,
+            thread_id: 9420,
+        };
+        assert!(should_reattach_tray(None, initial));
+        assert!(!should_reattach_tray(Some(initial), initial));
+        assert!(should_reattach_tray(
+            Some(initial),
+            TrayTarget {
+                hwnd: 0x2a0100,
+                thread_id: 9420,
+            }
+        ));
+        assert!(should_reattach_tray(
+            Some(initial),
+            TrayTarget {
+                hwnd: 0x1e116c,
+                thread_id: 9999,
+            }
+        ));
+        assert!(!should_reattach_tray(
+            None,
+            TrayTarget {
+                hwnd: 0,
+                thread_id: 9420,
+            }
+        ));
+        assert!(!should_reattach_tray(
+            None,
+            TrayTarget {
+                hwnd: 0x1e116c,
+                thread_id: 0,
+            }
+        ));
+    }
+
+    #[test]
+    fn hook_worker_ignores_startup_refresh_echo_and_reattaches_on_explorer_restart() {
+        use std::{
+            cell::{Cell, RefCell},
+            rc::Rc,
+        };
+
+        struct FakeHook {
+            id: usize,
+            events: Rc<RefCell<Vec<String>>>,
+        }
+
+        impl Drop for FakeHook {
+            fn drop(&mut self) {
+                self.events.borrow_mut().push(format!("drop:{}", self.id));
+            }
+        }
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut active: Option<(TrayTarget, FakeHook)> = None;
+        let first = TrayTarget {
+            hwnd: 0x1e116c,
+            thread_id: 1001,
+        };
+        let restarted = TrayTarget {
+            hwnd: 0x5b0200,
+            thread_id: 2002,
+        };
+        let current_target = Cell::new(first);
+        let mut next_id = 0usize;
+
+        let mut resolve = || -> Result<TrayTarget> { Ok(current_target.get()) };
+        let events_install = events.clone();
+        let mut install = |target: TrayTarget| -> Result<FakeHook> {
+            next_id += 1;
+            events_install.borrow_mut().push(format!(
+                "install:{next_id}:0x{:x}:{}",
+                target.hwnd, target.thread_id
+            ));
+            Ok(FakeHook {
+                id: next_id,
+                events: events_install.clone(),
+            })
+        };
+        let events_reattach = events.clone();
+        let mut on_reattached = |target: TrayTarget| {
+            events_reattach
+                .borrow_mut()
+                .push(format!("reattached:0x{:x}", target.hwnd));
+        };
+        let events_refresh = events.clone();
+        let mut refresh = || {
+            events_refresh.borrow_mut().push("refresh".to_string());
+        };
+
+        // 1. Initial attach installs once and broadcasts refresh.
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        assert!(handle_hook_worker_msg(
+            HookWorkerMsg::AttachInitial(reply_tx),
+            &mut active,
+            &mut resolve,
+            &mut install,
+            &mut on_reattached,
+            &mut refresh,
+        ));
+        assert!(reply_rx.recv().expect("reply").is_ok());
+        assert_eq!(*events.borrow(), vec!["install:1:0x1e116c:1001", "refresh"]);
+
+        // 2. Echoed TaskbarCreated from our own startup refresh must NOT drop or reinstall hook #1.
+        assert!(handle_hook_worker_msg(
+            HookWorkerMsg::TaskbarCreated,
+            &mut active,
+            &mut resolve,
+            &mut install,
+            &mut on_reattached,
+            &mut refresh,
+        ));
+        assert_eq!(*events.borrow(), vec!["install:1:0x1e116c:1001", "refresh"]);
+
+        // 3. Real Explorer restart (new HWND & tid) drops hook #1, installs hook #2, prunes, refreshes.
+        current_target.set(restarted);
+        assert!(handle_hook_worker_msg(
+            HookWorkerMsg::TaskbarCreated,
+            &mut active,
+            &mut resolve,
+            &mut install,
+            &mut on_reattached,
+            &mut refresh,
+        ));
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "install:1:0x1e116c:1001",
+                "refresh",
+                "drop:1",
+                "install:2:0x5b0200:2002",
+                "reattached:0x5b0200",
+                "refresh",
+            ]
+        );
+
+        // 4. Echoed TaskbarCreated from the reattach refresh is also a no-op.
+        assert!(handle_hook_worker_msg(
+            HookWorkerMsg::TaskbarCreated,
+            &mut active,
+            &mut resolve,
+            &mut install,
+            &mut on_reattached,
+            &mut refresh,
+        ));
+        assert_eq!(events.borrow().len(), 6);
+
+        // 5. Shutdown exits the loop cleanly and dropping `active` unhooks #2.
+        assert!(!handle_hook_worker_msg(
+            HookWorkerMsg::Shutdown,
+            &mut active,
+            &mut resolve,
+            &mut install,
+            &mut on_reattached,
+            &mut refresh,
+        ));
+        drop(active);
+        assert_eq!(events.borrow().last().map(String::as_str), Some("drop:2"));
+    }
+
+    #[test]
+    fn hook_worker_recovers_after_failed_initial_attach() {
+        use std::cell::Cell;
+
+        let mut active: Option<(TrayTarget, usize)> = None;
+        let ready = Cell::new(false);
+        let target = TrayTarget {
+            hwnd: 0x3333,
+            thread_id: 4444,
+        };
+        let mut resolve = || -> Result<TrayTarget> {
+            if ready.get() {
+                Ok(target)
+            } else {
+                Err("Shell_TrayWnd missing".into())
+            }
+        };
+        let installs = Cell::new(0usize);
+        let mut install = |_| -> Result<usize> {
+            let next = installs.get() + 1;
+            installs.set(next);
+            Ok(next)
+        };
+        let reattaches = Cell::new(0usize);
+        let mut on_reattached = |_| reattaches.set(reattaches.get() + 1);
+        let refreshes = Cell::new(0usize);
+        let mut refresh = || refreshes.set(refreshes.get() + 1);
+
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        assert!(handle_hook_worker_msg(
+            HookWorkerMsg::AttachInitial(reply_tx),
+            &mut active,
+            &mut resolve,
+            &mut install,
+            &mut on_reattached,
+            &mut refresh,
+        ));
+        assert!(reply_rx.recv().expect("reply").is_err());
+        assert!(active.is_none());
+        assert_eq!(refreshes.get(), 0);
+
+        ready.set(true);
+        assert!(handle_hook_worker_msg(
+            HookWorkerMsg::TaskbarCreated,
+            &mut active,
+            &mut resolve,
+            &mut install,
+            &mut on_reattached,
+            &mut refresh,
+        ));
+        assert_eq!(active, Some((target, 1)));
+        assert_eq!(reattaches.get(), 1);
+        assert_eq!(refreshes.get(), 1);
     }
 }

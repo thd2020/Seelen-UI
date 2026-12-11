@@ -29,43 +29,47 @@ const DLL_NAME: &str = "sluhk.dll";
 /// Type for the CallWndProc hook procedure exported by the DLL.
 type GetMsgProcFn = unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT;
 
-// SAFETY: HHOOK is a Windows handle that is safe to share between threads
-// even though it contains a raw pointer internally.
-unsafe impl Send for TrayHookLoader {}
-unsafe impl Sync for TrayHookLoader {}
-
+/// Owns the `WH_CALLWNDPROC` hook on `Shell_TrayWnd`'s thread.
+///
+/// Intentionally `!Send` / `!Sync`: Windows destroys an `HHOOK` automatically when the
+/// installing thread exits, so `TrayHookLoader` must live and drop on its dedicated worker thread.
 pub struct TrayHookLoader {
-    shell_tray_hwnd: isize,
     // Drop order matches declaration order: hook is uninstalled before DLL is freed.
     _hook_handle: Option<Owned<HHOOK>>,
     _dll_handle: Option<Owned<HMODULE>>,
 }
 
 impl TrayHookLoader {
-    /// Finds the current native taskbar, installs the tray hook, and broadcasts refresh messages.
-    pub fn new() -> Result<Self> {
+    /// Returns the live `Shell_TrayWnd` handle and owning thread id.
+    pub fn current_target() -> Result<TrayTarget> {
         let shell_tray = WindowsApi::find_window(None, None, None, Some("Shell_TrayWnd"))?;
-        let loader = Self::install(shell_tray)?;
-        Self::refresh();
-        Ok(loader)
+        let hwnd = shell_tray.0 as isize;
+        let (_pid, thread_id) = WindowsApi::window_thread_process_id(shell_tray);
+        if hwnd == 0 || thread_id == 0 {
+            return Err(format!("Shell_TrayWnd (0x{hwnd:x}) has no active thread").into());
+        }
+        Ok(TrayTarget { hwnd, thread_id })
     }
 
-    /// Loads `sluhk.dll` and installs `WH_CALLWNDPROC` on `shell_tray`'s thread without
+    /// Loads `sluhk.dll` and installs `WH_CALLWNDPROC` on `target`'s Explorer thread without
     /// broadcasting `TaskbarCreated`.
-    pub fn install(shell_tray: HWND) -> Result<Self> {
+    pub fn install(target: TrayTarget) -> Result<Self> {
+        if target.hwnd == 0 || target.thread_id == 0 {
+            return Err(format!("Invalid Shell_TrayWnd target (0x{:x})", target.hwnd).into());
+        }
+        let shell_tray = HWND(target.hwnd as _);
         let dll_path = Self::get_dll_path()?;
         let dll_handle = Self::load_dll(&dll_path)?;
         let call_msg_proc = Self::get_proc_address::<GetMsgProcFn>(*dll_handle, "CallWndProc")?;
 
-        let (_pid, thread_id) = WindowsApi::window_thread_process_id(shell_tray);
-        Self::log_taskband_info(shell_tray, thread_id);
+        Self::log_taskband_info(shell_tray, target.thread_id);
 
         let hook_handle = unsafe {
             SetWindowsHookExW(
                 WH_CALLWNDPROC,
                 Some(call_msg_proc),
                 Some((*dll_handle).into()),
-                thread_id,
+                target.thread_id,
             )
             .map_err(|e| format!("Failed to install hook: {:?}", e))?
         };
@@ -73,7 +77,6 @@ impl TrayHookLoader {
         log::info!("Tray hook DLL loaded and installed successfully");
 
         Ok(Self {
-            shell_tray_hwnd: shell_tray.0 as isize,
             _hook_handle: Some(unsafe { Owned::new(hook_handle) }),
             _dll_handle: Some(dll_handle),
         })
@@ -83,10 +86,6 @@ impl TrayHookLoader {
     pub fn refresh() {
         Util::refresh_tray_icons().log_error();
         Util::refresh_taskbar_buttons().log_error();
-    }
-
-    pub fn shell_tray_hwnd(&self) -> isize {
-        self.shell_tray_hwnd
     }
 
     /// Diagnostic: the hook is only installed on the `Shell_TrayWnd` thread, so `ITaskbarList3`
@@ -172,6 +171,13 @@ impl Drop for TrayHookLoader {
         // Fields drop in declaration order: hook_handle first, then _dll_handle.
         log::info!("Tray hook unloaded");
     }
+}
+
+/// Identifies a specific `Shell_TrayWnd` instance and the Explorer thread owning it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrayTarget {
+    pub hwnd: isize,
+    pub thread_id: u32,
 }
 
 fn stage_dll_in_dir(dir: &Path, content: &[u8], pid: u32) -> Result<PathBuf> {
