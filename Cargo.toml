@@ -96,3 +96,6 @@ scc = "3.8.4"
 
 [patch.crates-io]
 tao = { git = "https://github.com/eythaann/tao", branch = "dev" }
+
+[patch."https://github.com/Seelen-Inc/windows-keyboard-hook.git"]
+win-hotkeys = { git = "https://github.com/thd2020/windows-keyboard-hook.git", branch = "thd" }
